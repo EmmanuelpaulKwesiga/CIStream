@@ -64,7 +64,11 @@ struct ContentView: View {
                             sceDepth:            pending.sceDepth,
                             trebleBoost:         pending.trebleBoost,
                             effortRating:        rating,
-                            durationSeconds:     pending.durationSeconds
+                            durationSeconds:     pending.durationSeconds,
+                            estimatedSNRdB:      pending.estimatedSNRdB,
+                            noiseFloorDB:        pending.noiseFloorDB,
+                            minSNRdB:            pending.minSNRdB,
+                            maxSNRdB:            pending.maxSNRdB
                         )
                         modelContext.insert(record)
                         engine.clearPendingSession()

@@ -33,6 +33,21 @@ final class DSPProcessor {
     nonisolated(unsafe) private var noiseFrames = 0
     nonisolated(unsafe) private var gainSmooth  = [Float](repeating: 1,    count: 512)
 
+    // MARK: – Session-level SNR estimation (broadband, time-domain)
+    // Independent of the STFT gain path above: runs on every buffer regardless of
+    // suppressionStrength, so a session still yields an SNR estimate with suppression
+    // off (needed for with/without-processing comparison). This is an ESTIMATE —
+    // signal level vs. a tracked noise floor from the first ~200 ms — not a
+    // lab-grade ground-truth SNR (that requires separately known clean/noise signals).
+    private let levelCalibrationTarget = 35   // ~200 ms at 256-sample hop, matches noiseTarget
+    nonisolated(unsafe) private var levelCalFrames        = 0
+    nonisolated(unsafe) private var noiseFloorLinPowSum: Double = 0
+    nonisolated(unsafe) private var noiseFloorDBEstimate: Float? = nil
+    nonisolated(unsafe) private var snrDBSum: Double = 0
+    nonisolated(unsafe) private var snrSampleCount    = 0
+    nonisolated(unsafe) private var snrMinDB: Float =  .greatestFiniteMagnitude
+    nonisolated(unsafe) private var snrMaxDB: Float = -.greatestFiniteMagnitude
+
     init() {
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         vDSP_hann_window(&window, vDSP_Length(n), Int32(vDSP_HANN_NORM))
@@ -47,6 +62,53 @@ final class DSPProcessor {
         noiseFrames = 0
         noiseAcc    = [Float](repeating: 0,     count: h)
         noisePow    = [Float](repeating: 1e-10, count: h)
+        resetLevelCalibration()
+    }
+
+    // MARK: – Session-level SNR estimation API
+
+    /// Feed one buffer's broadband RMS level (dBFS). Call on every input buffer,
+    /// regardless of suppressionStrength — this is independent of the gain path.
+    nonisolated func trackLevel(_ levelDB: Float) {
+        if levelCalFrames < levelCalibrationTarget {
+            noiseFloorLinPowSum += Double(powf(10, levelDB / 10))
+            levelCalFrames += 1
+            if levelCalFrames == levelCalibrationTarget {
+                let meanLinPow = noiseFloorLinPowSum / Double(levelCalibrationTarget)
+                noiseFloorDBEstimate = 10 * log10f(Float(meanLinPow))
+            }
+            return
+        }
+        guard let floor = noiseFloorDBEstimate else { return }
+        let snr = levelDB - floor
+        snrDBSum += Double(snr)
+        snrSampleCount += 1
+        snrMinDB = min(snrMinDB, snr)
+        snrMaxDB = max(snrMaxDB, snr)
+    }
+
+    /// Restart noise-floor calibration only (mirrors the Wiener noise estimate reset).
+    nonisolated func resetLevelCalibration() {
+        levelCalFrames        = 0
+        noiseFloorLinPowSum   = 0
+        noiseFloorDBEstimate  = nil
+    }
+
+    /// Reset the whole-session SNR accumulator. Call once at session start.
+    func resetSessionSNRStats() {
+        snrDBSum       = 0
+        snrSampleCount = 0
+        snrMinDB       =  .greatestFiniteMagnitude
+        snrMaxDB       = -.greatestFiniteMagnitude
+        resetLevelCalibration()
+    }
+
+    /// Session SNR summary. Call once at session stop.
+    /// Returns nil fields if calibration never completed (very short sessions).
+    func sessionSNRSummary() -> (meanSNRdB: Float?, noiseFloorDB: Float?, minSNRdB: Float?, maxSNRdB: Float?) {
+        guard snrSampleCount > 0 else { return (nil, noiseFloorDBEstimate, nil, nil) }
+        let mean = Float(snrDBSum / Double(snrSampleCount))
+        return (mean, noiseFloorDBEstimate, snrMinDB, snrMaxDB)
     }
 
     // MARK: – Main DSP entry point (called on audio thread)

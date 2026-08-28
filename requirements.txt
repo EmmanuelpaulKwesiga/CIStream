@@ -1,0 +1,24 @@
+# Python dependencies for VocoderTest/vocoder_test.py and tools/ml_export/
+#
+# Setup:
+#   python3 -m venv tools/ml_export/venv
+#   source tools/ml_export/venv/bin/activate
+#   pip install -r requirements.txt
+#
+# Then run the vocoder comparison tool with:
+#   tools/ml_export/venv/bin/python3 VocoderTest/vocoder_test.py speech.wav noise.wav
+
+numpy
+scipy
+pystoi
+
+# DNN postfilter (Conv-TasNet) — offline only, see NOTES.md for why this
+# cannot run in the live Swift app yet (GlobLN / causality constraint).
+torch==2.7.0
+torchaudio==2.7.0
+asteroid
+requests
+huggingface_hub
+
+# Reserved for the eventual causal postfilter export step (not used yet):
+# coremltools==9.0

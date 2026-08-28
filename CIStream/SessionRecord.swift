@@ -11,12 +11,24 @@ final class SessionRecord {
     var timestamp:          Date
     var durationSeconds:    Double
 
+    // Estimated acoustic context for this session (signal level vs. tracked noise
+    // floor — see DSPProcessor.trackLevel). nil when a session is too short for the
+    // ~200 ms noise-floor calibration to complete.
+    var estimatedSNRdB:     Float?
+    var noiseFloorDB:       Float?
+    var minSNRdB:           Float?
+    var maxSNRdB:           Float?
+
     init(scene: String,
          suppressionStrength: Float,
          sceDepth: Float,
          trebleBoost: Float,
          effortRating: Int,
-         durationSeconds: Double) {
+         durationSeconds: Double,
+         estimatedSNRdB: Float? = nil,
+         noiseFloorDB: Float? = nil,
+         minSNRdB: Float? = nil,
+         maxSNRdB: Float? = nil) {
         self.scene               = scene
         self.suppressionStrength = suppressionStrength
         self.sceDepth            = sceDepth
@@ -24,6 +36,10 @@ final class SessionRecord {
         self.effortRating        = effortRating
         self.timestamp           = Date()
         self.durationSeconds     = durationSeconds
+        self.estimatedSNRdB      = estimatedSNRdB
+        self.noiseFloorDB        = noiseFloorDB
+        self.minSNRdB            = minSNRdB
+        self.maxSNRdB            = maxSNRdB
     }
 }
 
@@ -62,14 +78,24 @@ extension [SessionRecord] {
     /// CSV string of all records, newest first.
     func exportCSV() -> String {
         let fmt = ISO8601DateFormatter()
-        var csv = "timestamp,scene,suppression,sce_depth,treble_boost,effort_rating,duration_s\n"
+        var csv = "timestamp,scene,suppression,sce_depth,treble_boost,effort_rating,duration_s,"
+        csv += "estimated_snr_db,noise_floor_db,min_snr_db,max_snr_db\n"
         for r in sorted(by: { $0.timestamp > $1.timestamp }) {
             csv += "\(fmt.string(from: r.timestamp)),\(r.scene),"
             csv += "\(String(format: "%.3f", r.suppressionStrength)),"
             csv += "\(String(format: "%.3f", r.sceDepth)),"
             csv += "\(String(format: "%.3f", r.trebleBoost)),"
-            csv += "\(r.effortRating),\(String(format: "%.1f", r.durationSeconds))\n"
+            csv += "\(r.effortRating),\(String(format: "%.1f", r.durationSeconds)),"
+            csv += "\(Self.csvField(r.estimatedSNRdB)),"
+            csv += "\(Self.csvField(r.noiseFloorDB)),"
+            csv += "\(Self.csvField(r.minSNRdB)),"
+            csv += "\(Self.csvField(r.maxSNRdB))\n"
         }
         return csv
+    }
+
+    private static func csvField(_ value: Float?) -> String {
+        guard let value else { return "" }
+        return String(format: "%.2f", value)
     }
 }

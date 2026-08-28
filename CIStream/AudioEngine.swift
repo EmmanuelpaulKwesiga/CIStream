@@ -9,6 +9,10 @@ struct PendingSession: Identifiable {
     let sceDepth:           Float
     let trebleBoost:        Float
     let durationSeconds:    Double
+    let estimatedSNRdB:     Float?
+    let noiseFloorDB:       Float?
+    let minSNRdB:           Float?
+    let maxSNRdB:           Float?
 }
 
 @Observable
@@ -85,6 +89,7 @@ final class AudioEngine {
             player.play()
             status       = .running
             sessionStart = Date()
+            processor.resetSessionSNRStats()
             refreshRouteAndLatency()
         } catch {
             let msg = (error as NSError).code == 561_017_449
@@ -105,12 +110,17 @@ final class AudioEngine {
         let duration = Date().timeIntervalSince(sessionStart ?? Date())
         sessionStart = nil
         if duration >= 5 {
+            let snr = processor.sessionSNRSummary()
             pendingSession = PendingSession(
                 scene:               currentScene.rawValue,
                 suppressionStrength: suppressionStrength,
                 sceDepth:            sceDepth,
                 trebleBoost:         trebleBoost,
-                durationSeconds:     duration
+                durationSeconds:     duration,
+                estimatedSNRdB:      snr.meanSNRdB,
+                noiseFloorDB:        snr.noiseFloorDB,
+                minSNRdB:            snr.minSNRdB,
+                maxSNRdB:            snr.maxSNRdB
             )
         }
     }
@@ -147,6 +157,7 @@ final class AudioEngine {
 
         input.installTap(onBus: 0, bufferSize: 256, format: format) { buffer, _ in
             let level     = AudioEngine.rmsDB(buffer)
+            processorRef.trackLevel(level)
             let processed = processorRef.process(buffer)
             playerRef.scheduleBuffer(processed)
             Task { @MainActor [weak self] in

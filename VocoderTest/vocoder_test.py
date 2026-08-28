@@ -5,15 +5,21 @@ CIStream Vocoder Test
 Simulates cochlear implant hearing to validate audio preprocessing quality.
 
 What it does:
-  1. Generates synthetic speech-like audio + cafeteria noise at 0 dB SNR
-  2. Applies a Wiener-filter to simulate CIStream DSP preprocessing
-  3. Runs all three signals through a 16-channel CI vocoder
-  4. Saves 6 WAV files you can listen to
-  5. Reports objective metrics (SNR gain, envelope correlation, STOI)
+  1. Loads (or generates) speech + noise, mixes at 0 dB SNR
+  2. Applies the Wiener filter (matches the live app's DSPProcessor)
+  3. Runs the pretrained Conv-TasNet DNN as a postfilter on the Wiener output
+     (offline only — see SECTION 1b for why this can't run live yet)
+  4. Runs all conditions through a 16-channel CI vocoder, 4 brand profiles
+  5. Saves WAV files you can listen to and share
+  6. Reports objective metrics (SNR, envelope correlation, STOI) per condition
 
 Usage:
-  python3 vocoder_test.py                        # use generated test audio
-  python3 vocoder_test.py speech.wav noise.wav   # use real audio files
+  python3 vocoder_test.py                          # generated test audio, with DNN
+  python3 vocoder_test.py speech.wav noise.wav      # real audio files, with DNN
+  python3 vocoder_test.py speech.wav noise.wav --no-dnn   # skip the DNN stage
+
+The DNN stage needs torch + asteroid. If you see it get skipped, run instead with:
+  tools/ml_export/venv/bin/python3 vocoder_test.py speech.wav noise.wav
 """
 
 import numpy as np
@@ -22,6 +28,106 @@ from scipy.io import wavfile
 import sys, os
 
 SR = 44100
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SECTION 1b — DNN POSTFILTER (Conv-TasNet, offline only)
+#
+# This runs the actual pretrained Conv-TasNet checkpoint (Keles 2022, the same
+# model used in Schulz et al. 2026's CI SRT-benefit study). It is deliberately
+# NOT part of the live Swift app: this checkpoint uses Global Layer Norm, which
+# needs the statistics of a whole clip to normalise correctly, so it cannot run
+# causally on a live 256-sample microphone buffer without retraining. Offline,
+# on a complete recorded file, that constraint does not apply, so this is a
+# legitimate way to preview what a causal, trained version of this idea could
+# sound like — not a preview of the live app's real-time behaviour.
+#
+# Pipeline position: this runs on the WIENER FILTER'S OUTPUT, not raw noisy
+# input, matching the hybrid architecture decided for the eventual live design
+# (classical filter does the primary suppression; DNN only refines its output).
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CONV_TASNET_SR = 16000
+_conv_tasnet_model = None
+
+
+def _load_conv_tasnet():
+    """Lazily load and cache the pretrained Conv-TasNet checkpoint."""
+    global _conv_tasnet_model
+    if _conv_tasnet_model is not None:
+        return _conv_tasnet_model
+    try:
+        import torch
+        from asteroid.models import BaseModel
+    except ImportError as e:
+        raise RuntimeError(
+            "Conv-TasNet DNN postfilter requires torch + asteroid. "
+            "Run this script with: tools/ml_export/venv/bin/python3 vocoder_test.py ..."
+        ) from e
+
+    # The checkpoint predates torch 2.6's weights_only=True default; it is a
+    # trusted source (the exact model cited in Schulz et al. 2026), so we
+    # explicitly allow the legacy unpickling path for this one load.
+    _orig_load = torch.load
+
+    def _patched_load(*args, **kwargs):
+        kwargs["weights_only"] = False
+        return _orig_load(*args, **kwargs)
+
+    torch.load = _patched_load
+    try:
+        model = BaseModel.from_pretrained("cankeles/ConvTasNet_WHAMR_enhsingle_16k")
+    finally:
+        torch.load = _orig_load
+    model.eval()
+    _conv_tasnet_model = model
+    return model
+
+
+def conv_tasnet_denoise(audio: np.ndarray, sr: int = SR) -> np.ndarray:
+    """
+    Run audio through the pretrained Conv-TasNet enhancement model.
+    Resamples sr -> 16 kHz (model's native rate) -> back to sr.
+
+    Uses asteroid.separate.numpy_separate rather than calling the model
+    directly: this checkpoint's raw forward-pass output is not naturally
+    scaled to match its input (confirmed empirically — raw output RMS came
+    back ~15000x louder than the input). Asteroid's own separate() wrapper
+    applies a corrective rescale (`out *= in.abs().sum() / out.abs().sum()`,
+    flagged in their source as a known FIXME) that a direct model() call
+    skips. Using their wrapper avoids re-deriving that correction by hand.
+    """
+    # _load_conv_tasnet() raises a clear RuntimeError if torch/asteroid are
+    # missing — must happen before any other torch-dependent import below.
+    model = _load_conv_tasnet()
+    from asteroid.separate import numpy_separate
+
+    # Exact rational resampling: 44100 * (160/441) = 16000
+    if sr != _CONV_TASNET_SR:
+        g = np.gcd(sr, _CONV_TASNET_SR)
+        up, down = _CONV_TASNET_SR // g, sr // g
+        audio_16k = signal.resample_poly(audio.astype(np.float64), up, down)
+    else:
+        audio_16k = audio.astype(np.float64)
+
+    # numpy_separate expects (channels, time); this checkpoint is mono (in_channels=1).
+    out = numpy_separate(model, audio_16k.astype(np.float32)[None, :])
+    out_16k = np.asarray(out).squeeze()
+
+    if sr != _CONV_TASNET_SR:
+        g = np.gcd(sr, _CONV_TASNET_SR)
+        up, down = sr // g, _CONV_TASNET_SR // g
+        out_sr = signal.resample_poly(out_16k, up, down)
+    else:
+        out_sr = out_16k
+
+    # Length can drift by a sample or two through the resample round-trip.
+    n = len(audio)
+    if len(out_sr) < n:
+        out_sr = np.pad(out_sr, (0, n - len(out_sr)))
+    else:
+        out_sr = out_sr[:n]
+
+    return out_sr.astype(np.float32)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SECTION 1 — AUDIO GENERATION
@@ -103,47 +209,93 @@ def mix_at_snr(speech: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarr
 # ─────────────────────────────────────────────────────────────────────────────
 
 def wiener_filter(noisy: np.ndarray, sr=SR,
-                  noise_est_ms=200, frame_ms=20, strength=0.80) -> np.ndarray:
+                  noise_est_ms=200, strength=0.80) -> np.ndarray:
     """
-    Spectral Wiener filter — the core of Stage 1 (SNR Engine).
+    Spectral Wiener filter — matches the live app's DSPProcessor.swift frame by
+    frame, not just in formula but in the frame geometry and (crucially) the
+    recursive gain smoothing across frames.
 
-    How it works:
-      1. Estimate noise power from the first `noise_est_ms` ms (assumes
-         noise is stationary at onset — true in most room environments).
-      2. Compute a per-frequency gain: G(f) = max(1 - strength * N(f)/S(f), 0)
-         where S(f) is the signal power and N(f) is the noise estimate.
-         Frequencies dominated by noise get suppressed; speech frequencies pass.
-      3. Apply gain in the STFT domain and reconstruct.
+    An earlier version of this function computed each frame's gain independently
+    (via scipy's batched stft/istft), which is NOT what the app does. Without
+    smoothing, per-bin noise estimates jitter frame to frame even over steady
+    background noise, so gain flips between "pass" and "kill" on isolated bins —
+    heard as musical noise / a choppy, warbly quality. DSPProcessor.swift avoids
+    this by blending each frame's gain with the previous frame's (IIR, alpha=0.85)
+    and using a higher floor (0.20, not 0.05) so bins are attenuated, not silenced.
+    This version replicates both, using the same 1024-sample window / 256-sample
+    hop (75% overlap, Hann, COLA-compliant) as the app.
 
     `strength` maps directly to the user's "suppression" slider in the app:
-      0.0 = passthrough (Phase 1)
+      0.0 = passthrough
       0.8 = moderate suppression (good default)
       1.0 = aggressive suppression (risks speech distortion)
     """
-    frame_len = int(sr * frame_ms / 1000)
-    hop = frame_len // 2
+    n   = 1024
+    hop = 256
+    h   = n // 2
+    smoothing = 0.85
+    floor     = 0.20
+    # ~200 ms of calibration, expressed in hops — matches DSPProcessor's
+    # noiseTarget=35 at the same 256-sample hop and a 44.1 kHz stream.
+    noise_target = max(1, round(sr * (noise_est_ms / 1000) / hop))
 
-    # Step 1: noise estimate
-    noise_frames = noisy[:int(sr * noise_est_ms / 1000)]
-    _, _, N_stft = signal.stft(noise_frames, sr, nperseg=frame_len, noverlap=hop)
-    noise_power = np.mean(np.abs(N_stft) ** 2, axis=1, keepdims=True)
+    window = signal.windows.hann(n, sym=False)
 
-    # Step 2: STFT of full signal + Wiener gain
-    f, t_ax, X = signal.stft(noisy, sr, nperseg=frame_len, noverlap=hop)
-    signal_power = np.abs(X) ** 2
-    # Floor at 0.05 to avoid complete silence (musical noise artefact)
-    gain = np.maximum(1.0 - strength * (noise_power / (signal_power + 1e-12)), 0.05)
-    X_out = X * gain
+    x = noisy.astype(np.float64)
+    padded  = np.concatenate([np.zeros(n), x, np.zeros(n)])
+    out     = np.zeros(len(padded))
+    in_buf  = np.zeros(n)
+    out_ring = np.zeros(n)
 
-    # Step 3: reconstruct
-    _, out = signal.istft(X_out, sr, nperseg=frame_len, noverlap=hop)
-    out = out[:len(noisy)]
-    out = out.astype(np.float32)
+    noise_pow    = np.full(h, 1e-10)
+    noise_acc    = np.zeros(h)
+    noise_frames = 0
+    gain_smooth  = np.ones(h)
 
-    # Match output loudness to input (compression should not change level much)
-    scale = _rms(noisy) / (_rms(out) + 1e-12)
-    out *= min(scale, 2.0)
-    return _norm(out, np.max(np.abs(noisy))).astype(np.float32)
+    n_hops = (len(padded) - n) // hop
+    pos = 0
+    for _ in range(n_hops):
+        # Slide analysis window: drop oldest hop, append new hop.
+        in_buf[:-hop] = in_buf[hop:]
+        in_buf[-hop:] = padded[pos:pos + hop]
+        pos += hop
+
+        windowed = in_buf * window
+        X = np.fft.rfft(windowed, n=n)[:h]
+        power = np.abs(X) ** 2
+
+        if noise_frames < noise_target:
+            noise_acc += power
+            noise_frames += 1
+            if noise_frames == noise_target:
+                noise_pow = noise_acc / noise_target
+            g = np.ones(h)   # transparent during calibration, matches the app
+        else:
+            raw = np.maximum(1.0 - strength * noise_pow / np.maximum(power, 1e-10), floor)
+            gain_smooth = smoothing * gain_smooth + (1.0 - smoothing) * raw
+            g = gain_smooth
+
+        X_full = np.zeros(n // 2 + 1, dtype=complex)
+        X_full[:h] = X * g
+        frame_out = np.fft.irfft(X_full, n=n)
+
+        out_ring += frame_out
+        out[pos - hop:pos] += out_ring[:hop]
+
+        out_ring[:-hop] = out_ring[hop:]
+        out_ring[-hop:] = 0
+
+    # COLA normalization: for this Hann window at 75% overlap (hop=n/4), the
+    # sum of overlapping shifted windows is exactly 2.0 (verified empirically),
+    # not 1.0 — overlap-add without this correction doubles the signal's energy.
+    cola_scale = 2.0
+    # Group delay: overlap-add needs (n - hop) samples to reach steady-state
+    # reconstruction (verified empirically via cross-correlation, matches theory
+    # exactly). The leading `n` zero-pad absorbs most of this, but not all of it.
+    settle_delay = n - hop
+    start = n + settle_delay
+    result = out[start:start + len(noisy)] / cola_scale
+    return result.astype(np.float32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -379,84 +531,105 @@ def save(path, audio, sr=SR):
     print(f"  -> {os.path.basename(path)}")
 
 
-def run(out_dir):
+def run(out_dir, use_dnn=True, audio_paths=None):
+    import shutil
+    if os.path.isdir(out_dir):
+        shutil.rmtree(out_dir)   # avoid stale files from older naming schemes/runs
     os.makedirs(out_dir, exist_ok=True)
     bar = "=" * 62
 
     print(f"\n{bar}\nCIStream Vocoder Test\n{bar}")
 
     # ── Load or generate audio ────────────────────────────────────────────────
-    if len(sys.argv) == 3:
-        print("\n[1/5] Loading audio files ...")
-        _, speech_raw = wavfile.read(sys.argv[1])
-        _, noise_raw  = wavfile.read(sys.argv[2])
+    if audio_paths:
+        print("\n[1/6] Loading audio files ...")
+        _, speech_raw = wavfile.read(audio_paths[0])
+        _, noise_raw  = wavfile.read(audio_paths[1])
         speech = _norm(speech_raw.astype(np.float32), 0.70)
         noise  = _norm(noise_raw.astype(np.float32), 0.75)
         if len(noise) < len(speech):
             noise = np.tile(noise, int(np.ceil(len(speech) / len(noise))))
         noise = noise[:len(speech)]
     else:
-        print("\n[1/5] Generating synthetic test audio ...")
+        print("\n[1/6] Generating synthetic test audio ...")
         speech = generate_speech(duration=3.3)
         noise  = generate_cafeteria_noise(duration=3.3)
 
     noisy = mix_at_snr(speech, noise, snr_db=0)   # 0 dB SNR = hard condition
 
-    save(os.path.join(out_dir, "1_clean_speech.wav"),   speech)
-    save(os.path.join(out_dir, "2_noisy_0dBSNR.wav"),   noisy)
+    save(os.path.join(out_dir, "1_clean_speech.wav"), speech)
+    save(os.path.join(out_dir, "2_noisy_0dBSNR.wav"), noisy)
 
-    # ── CIStream preprocessing simulation ────────────────────────────────────
-    print("\n[2/5] Simulating CIStream DSP (Wiener noise suppression) ...")
-    processed = wiener_filter(noisy, strength=0.80)
-    save(os.path.join(out_dir, "3_cistream_processed.wav"), processed)
+    # ── Stage 1: Wiener filter (matches the live app's DSPProcessor logic) ───
+    print("\n[2/6] Simulating CIStream DSP (Wiener noise suppression) ...")
+    wiener_only = wiener_filter(noisy, strength=0.80)
+    save(os.path.join(out_dir, "3_wiener_only.wav"), wiener_only)
+
+    # ── Stage 2: DNN postfilter on top of the Wiener output ──────────────────
+    wiener_dnn = None
+    if use_dnn:
+        print("\n[3/6] Running Conv-TasNet DNN postfilter on the Wiener output ...")
+        try:
+            wiener_dnn = conv_tasnet_denoise(wiener_only, sr=SR)
+            save(os.path.join(out_dir, "4_wiener_dnn.wav"), wiener_dnn)
+        except RuntimeError as e:
+            print(f"      Skipping DNN stage: {e}")
+    else:
+        print("\n[3/6] Skipping DNN stage (use_dnn=False) ...")
 
     # ── CI vocoder — all four brand profiles ─────────────────────────────────
-    print("\n[3/5] Applying CI vocoder (4 brand profiles) ...")
-    print("      (this takes ~30 seconds — each brand in its own subfolder)\n")
+    print("\n[4/6] Applying CI vocoder (4 brand profiles) ...")
+    print("      (each brand in its own subfolder)\n")
 
     for prof in ["cochlear", "medel", "ab", "generic"]:
         info = CI_PROFILES[prof]
         print(f"  [{prof.upper()}] {info['label']}")
         sub = os.path.join(out_dir, prof)
         os.makedirs(sub, exist_ok=True)
-        save(os.path.join(sub, "4_vocoded_clean.wav"),     ci_vocoder(speech,    profile=prof))
-        save(os.path.join(sub, "5_vocoded_noisy.wav"),     ci_vocoder(noisy,     profile=prof))
-        save(os.path.join(sub, "6_vocoded_processed.wav"), ci_vocoder(processed, profile=prof))
-
-    # Use generic for the metrics section
-    voc_noisy     = ci_vocoder(noisy)
-    voc_processed = ci_vocoder(processed)
+        save(os.path.join(sub, "5_vocoded_clean.wav"),       ci_vocoder(speech,      profile=prof))
+        save(os.path.join(sub, "6_vocoded_noisy.wav"),       ci_vocoder(noisy,       profile=prof))
+        save(os.path.join(sub, "7_vocoded_wiener_only.wav"), ci_vocoder(wiener_only, profile=prof))
+        if wiener_dnn is not None:
+            save(os.path.join(sub, "8_vocoded_wiener_dnn.wav"), ci_vocoder(wiener_dnn, profile=prof))
 
     # ── Metrics ───────────────────────────────────────────────────────────────
-    print("\n[4/5] Computing metrics ...")
+    print("\n[5/6] Computing metrics ...")
 
-    snr_in   = snr_db(speech, noisy)
-    snr_out  = snr_db(speech, processed)
-    ec_noisy = envelope_correlation(speech, noisy)
-    ec_proc  = envelope_correlation(speech, processed)
-    st_noisy = try_stoi(speech, noisy, SR)
-    st_proc  = try_stoi(speech, processed, SR)
+    conditions = [("Noisy (no processing)", noisy), ("Wiener only", wiener_only)]
+    if wiener_dnn is not None:
+        conditions.append(("Wiener + DNN", wiener_dnn))
+
+    results = []
+    for label, sig in conditions:
+        results.append((
+            label,
+            snr_db(speech, sig),
+            envelope_correlation(speech, sig),
+            try_stoi(speech, sig, SR),
+        ))
 
     # ── Report ────────────────────────────────────────────────────────────────
     print(f"\n{bar}")
     print("RESULTS")
     print(bar)
-    print(f"\n  {'Metric':<34} {'Noisy (no app)':>14} {'Processed (app)':>15} {'Gain':>8}")
-    print(f"  {'-'*34} {'-'*14} {'-'*15} {'-'*8}")
-
-    def row(label, a, b):
-        delta = b - a
-        sign  = "+" if delta >= 0 else ""
-        print(f"  {label:<34} {a:>14.3f} {b:>15.3f} {sign}{delta:>7.3f}")
-
-    row("SNR (dB)", snr_in, snr_out)
-    row("Envelope correlation (0→1)", ec_noisy, ec_proc)
-    if st_noisy is not None:
-        row("STOI intelligibility (0→1)", st_noisy, st_proc)
+    have_stoi = results[0][3] is not None
+    header = f"\n  {'Condition':<26} {'SNR (dB)':>10} {'Envelope corr':>14}"
+    if have_stoi:
+        header += f" {'STOI':>8}"
+    print(header)
+    print(f"  {'-'*26} {'-'*10} {'-'*14}" + (f" {'-'*8}" if have_stoi else ""))
+    for label, s, ec, st in results:
+        line = f"  {label:<26} {s:>10.3f} {ec:>14.3f}"
+        if have_stoi and st is not None:
+            line += f" {st:>8.3f}"
+        print(line)
 
     print(f"\n{bar}")
     print("LISTENING TEST")
     print(bar)
+    dnn_line = ("    8_vocoded_wiener_dnn.wav   <- Wiener filter + DNN postfilter\n"
+                if wiener_dnn is not None else
+                "    (DNN stage skipped — run with the ml_export venv's python to include it)\n")
     print(f"""
   Four subfolders — each simulates a different CI brand:
 
@@ -479,23 +652,31 @@ def run(out_dir):
                 Our benchmark condition.
 
   In each folder, listen in this order:
-    4_vocoded_clean.wav       <- best case (no noise)
-    5_vocoded_noisy.wav       <- WITHOUT CIStream (noise at 0 dB SNR)
-    6_vocoded_processed.wav   <- WITH CIStream
-
+    5_vocoded_clean.wav          <- best case (no noise)
+    6_vocoded_noisy.wav          <- no processing (noise at 0 dB SNR)
+    7_vocoded_wiener_only.wav    <- Wiener filter only (current live app)
+{dnn_line}
   All files sound robotic. That is correct — the vocoder keeps only
   the slow amplitude envelope of each frequency band. The question is
-  whether (6) is more intelligible than (5) in each brand folder.
+  whether each later file is more intelligible than the one before it.
 
   Key observation: the MED-EL folder will sound most natural in the
   bass. The Cochlear folder will sound most stripped-down. This
   matches real-world reports from CI users across brands.
+
+  IMPORTANT: the Wiener+DNN condition uses the pretrained Conv-TasNet
+  checkpoint (Keles 2022) applied OFFLINE to a whole file. It previews what
+  a trained DNN postfilter idea could sound like — it is NOT a preview of
+  the live app's real-time behaviour, since this checkpoint cannot run
+  causally on a live microphone stream (see project notes on GlobLN).
 """)
     print(f"  Output saved to: {out_dir}")
-    print(f"  Saved to: {out_dir}")
     print(f"{bar}\n")
 
 
 if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if a != "--no-dnn"]
+    use_dnn = "--no-dnn" not in sys.argv
+    audio_paths = args if len(args) == 2 else None
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
-    run(out_dir)
+    run(out_dir, use_dnn=use_dnn, audio_paths=audio_paths)
