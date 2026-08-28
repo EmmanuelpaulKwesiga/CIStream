@@ -300,9 +300,7 @@ def wiener_filter(noisy: np.ndarray, sr=SR,
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SECTION 3 — CI VOCODER
-# Standard research tool: simulates what a cochlear implant user hears.
-# Used in virtually all CI signal processing papers for pre-clinical validation.
-#
+# Simulates what a cochlear implant user hears.
 # How it works:
 #   A cochlear implant splits incoming sound into N frequency bands and encodes
 #   only the slow amplitude envelope of each band — NOT the fine spectral detail.
