@@ -2,16 +2,8 @@
 """
 CIStream Vocoder Test
 ---------------------
-Simulates cochlear implant hearing to validate audio preprocessing quality.
-
-What it does:
-  1. Loads (or generates) speech + noise, mixes at 0 dB SNR
-  2. Applies the Wiener filter (matches the live app's DSPProcessor)
-  3. Runs the pretrained Conv-TasNet DNN as a postfilter on the Wiener output
-     (offline only — see SECTION 1b for why this can't run live yet)
-  4. Runs all conditions through a 16-channel CI vocoder, 4 brand profiles
-  5. Saves WAV files you can listen to and share
-  6. Reports objective metrics (SNR, envelope correlation, STOI) per condition
+Runs noisy speech through Wiener filter, DNN postfilter, and CI vocoder, then
+reports SNR/envelope-correlation/STOI per condition. Full rationale in VERBOSE_NOTES.md.
 
 Usage:
   python3 vocoder_test.py                          # generated test audio, with DNN
@@ -30,20 +22,8 @@ import sys, os
 SR = 44100
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 1b — DNN POSTFILTER (Conv-TasNet, offline only)
-#
-# This runs the actual pretrained Conv-TasNet checkpoint (Keles 2022, the same
-# model used in Schulz et al. 2026's CI SRT-benefit study). It is deliberately
-# NOT part of the live Swift app: this checkpoint uses Global Layer Norm, which
-# needs the statistics of a whole clip to normalise correctly, so it cannot run
-# causally on a live 256-sample microphone buffer without retraining. Offline,
-# on a complete recorded file, that constraint does not apply, so this is a
-# legitimate way to preview what a causal, trained version of this idea could
-# sound like — not a preview of the live app's real-time behaviour.
-#
-# Pipeline position: this runs on the WIENER FILTER'S OUTPUT, not raw noisy
-# input, matching the hybrid architecture decided for the eventual live design
-# (classical filter does the primary suppression; DNN only refines its output).
+# SECTION 1b: DNN POSTFILTER (Conv-TasNet, offline only, runs on Wiener output)
+# Offline only: needs whole-clip stats to normalize, can't run on a live buffer.
 # ─────────────────────────────────────────────────────────────────────────────
 
 _CONV_TASNET_SR = 16000
@@ -84,20 +64,9 @@ def _load_conv_tasnet():
 
 
 def conv_tasnet_denoise(audio: np.ndarray, sr: int = SR) -> np.ndarray:
-    """
-    Run audio through the pretrained Conv-TasNet enhancement model.
-    Resamples sr -> 16 kHz (model's native rate) -> back to sr.
-
-    Uses asteroid.separate.numpy_separate rather than calling the model
-    directly: this checkpoint's raw forward-pass output is not naturally
-    scaled to match its input (confirmed empirically — raw output RMS came
-    back ~15000x louder than the input). Asteroid's own separate() wrapper
-    applies a corrective rescale (`out *= in.abs().sum() / out.abs().sum()`,
-    flagged in their source as a known FIXME) that a direct model() call
-    skips. Using their wrapper avoids re-deriving that correction by hand.
-    """
+    """Run audio through Conv-TasNet, resampling sr -> 16k -> sr; uses numpy_separate, not a raw model() call, since that skips a required output rescale."""
     # _load_conv_tasnet() raises a clear RuntimeError if torch/asteroid are
-    # missing — must happen before any other torch-dependent import below.
+    # missing; must happen before any other torch-dependent import below.
     model = _load_conv_tasnet()
     from asteroid.separate import numpy_separate
 
@@ -130,19 +99,11 @@ def conv_tasnet_denoise(audio: np.ndarray, sr: int = SR) -> np.ndarray:
     return out_sr.astype(np.float32)
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 1 — AUDIO GENERATION
-# Produces speech-like and noise-like signals without needing real recordings.
-# The temporal envelope structure (slow amplitude modulations) is what matters
-# for CI users — so even synthetic signals reveal the DSP effect.
+# SECTION 1: AUDIO GENERATION (synthetic, no real recordings needed)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def generate_speech(duration=3.3, sr=SR, onset_ms=300) -> np.ndarray:
-    """
-    Voiced speech analogue: 300 ms silence then harmonic tone modulated at
-    syllable rate (~4 Hz). The silent onset lets the Wiener filter estimate
-    the noise floor before speech begins — matching real-world conditions
-    (you enter a noisy room, then someone starts talking).
-    """
+    """Silence, then a harmonic tone modulated at syllable rate, so the Wiener filter can calibrate on the silent onset first."""
     onset_samples = int(onset_ms * sr / 1000)
     speech_duration = duration - onset_ms / 1000
     n_speech = int(speech_duration * sr)
@@ -163,7 +124,7 @@ def generate_speech(duration=3.3, sr=SR, onset_ms=300) -> np.ndarray:
         syllable[mask] *= 0.05
 
     speech_part = _norm(voice * syllable, 0.70)
-    # Prepend silence — noise only during onset, speech after
+    # Prepend silence so noise-only calibration happens before speech
     return np.concatenate([
         np.zeros(onset_samples, dtype=np.float32), speech_part
     ])
@@ -184,7 +145,7 @@ def generate_cafeteria_noise(duration=3.3, sr=SR) -> np.ndarray:
     a = [1, -2.494956002, 2.017265875, -0.522189400]
     pink = signal.lfilter(b, a, white)
 
-    # Interfering talker (different modulation frequency — 3 Hz)
+    # Interfering talker (different modulation frequency, 3 Hz)
     interferer = (np.sin(2 * np.pi * 220 * t) *
                   np.clip(np.sin(2 * np.pi * 3 * t + 1.2), 0, None) ** 0.5)
 
@@ -203,39 +164,18 @@ def mix_at_snr(speech: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarr
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 2 — DSP SIMULATION
-# Approximates what CIStream's DSPProcessor will do in Phase 2.
-# Real app will use this same logic on the audio thread, per buffer.
+# SECTION 2: DSP SIMULATION (mirrors the live app's DSPProcessor.swift)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def wiener_filter(noisy: np.ndarray, sr=SR,
                   noise_est_ms=200, strength=0.80) -> np.ndarray:
-    """
-    Spectral Wiener filter — matches the live app's DSPProcessor.swift frame by
-    frame, not just in formula but in the frame geometry and (crucially) the
-    recursive gain smoothing across frames.
-
-    An earlier version of this function computed each frame's gain independently
-    (via scipy's batched stft/istft), which is NOT what the app does. Without
-    smoothing, per-bin noise estimates jitter frame to frame even over steady
-    background noise, so gain flips between "pass" and "kill" on isolated bins —
-    heard as musical noise / a choppy, warbly quality. DSPProcessor.swift avoids
-    this by blending each frame's gain with the previous frame's (IIR, alpha=0.85)
-    and using a higher floor (0.20, not 0.05) so bins are attenuated, not silenced.
-    This version replicates both, using the same 1024-sample window / 256-sample
-    hop (75% overlap, Hann, COLA-compliant) as the app.
-
-    `strength` maps directly to the user's "suppression" slider in the app:
-      0.0 = passthrough
-      0.8 = moderate suppression (good default)
-      1.0 = aggressive suppression (risks speech distortion)
-    """
+    """Matches DSPProcessor.swift frame-for-frame, including gain smoothing across frames, which is what stops musical noise; strength 0=passthrough, 0.8=default, 1.0=aggressive."""
     n   = 1024
     hop = 256
     h   = n // 2
     smoothing = 0.85
     floor     = 0.20
-    # ~200 ms of calibration, expressed in hops — matches DSPProcessor's
+    # ~200 ms of calibration, expressed in hops, matches DSPProcessor's
     # noiseTarget=35 at the same 256-sample hop and a 44.1 kHz stream.
     noise_target = max(1, round(sr * (noise_est_ms / 1000) / hop))
 
@@ -285,60 +225,17 @@ def wiener_filter(noisy: np.ndarray, sr=SR,
         out_ring[:-hop] = out_ring[hop:]
         out_ring[-hop:] = 0
 
-    # COLA normalization: for this Hann window at 75% overlap (hop=n/4), the
-    # sum of overlapping shifted windows is exactly 2.0 (verified empirically),
-    # not 1.0 — overlap-add without this correction doubles the signal's energy.
-    cola_scale = 2.0
-    # Group delay: overlap-add needs (n - hop) samples to reach steady-state
-    # reconstruction (verified empirically via cross-correlation, matches theory
-    # exactly). The leading `n` zero-pad absorbs most of this, but not all of it.
-    settle_delay = n - hop
+    cola_scale = 2.0   # Hann at 75% overlap sums to 2.0, not 1.0; verified empirically.
+    settle_delay = n - hop   # OLA group delay, verified via cross-correlation.
     start = n + settle_delay
     result = out[start:start + len(noisy)] / cola_scale
     return result.astype(np.float32)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 3 — CI VOCODER
-# Standard research tool: simulates what a cochlear implant user hears.
-# Used in virtually all CI signal processing papers for pre-clinical validation.
-#
-# How it works:
-#   A cochlear implant splits incoming sound into N frequency bands and encodes
-#   only the slow amplitude envelope of each band — NOT the fine spectral detail.
-#   The vocoder replicates this by:
-#     1. Band-pass filtering input into N channels (log-spaced, like the cochlea)
-#     2. Extracting the amplitude envelope of each band (rectify + low-pass)
-#     3. Multiplying the envelope onto a noise carrier in the same frequency band
-#     4. Summing all channels
-#
-# Brand-specific presets (see CI_PROFILES dict below):
-#
-#   Cochlear Nucleus (ACE strategy)
-#     22 physical electrodes, but ACE selects only the 8 highest-energy channels
-#     each analysis frame — the rest are silent. This "spectral maxima" approach
-#     means effective perceptual channels ≈ 8. We model this by using 8 active
-#     channels and suppressing the rest.
-#     Frequency range: 188 – 8500 Hz
-#
-#   MED-EL SONNET (FSP strategy)
-#     12 electrodes. Bottom 3 channels (below ~300 Hz) encode temporal fine
-#     structure — the rapid oscillation pattern of low-frequency sounds. This is
-#     the only CI strategy that partially transmits fine structure. We model this
-#     by using sinusoidal carriers (not noise) in the lowest 3 channels, which
-#     preserves pitch cues in the bass. The upper 9 channels remain noise-band.
-#     Frequency range: 70 – 8500 Hz (wider bass than Cochlear/AB)
-#
-#   Advanced Bionics Naída CI (HiRes / Fidelity 120)
-#     16 physical electrodes. Fidelity 120 uses current steering between adjacent
-#     electrodes to create 120 virtual channels — but channel interaction limits
-#     practical resolution to ~8–12 perceptual channels. We model this with 16
-#     channels (generous estimate, representing a good AB user outcome).
-#     Frequency range: 188 – 8000 Hz
-#
-#   Generic / Research (standard noise-band vocoder)
-#     16 channels, 100–8000 Hz. Used in most published CI research. Does not
-#     model any specific device — represents an idealized average CI.
+# SECTION 3: CI VOCODER: band-pass into N channels, keep only each band's
+# envelope, ride it on a noise carrier. Brand presets in CI_PROFILES below;
+# full per-brand rationale in VERBOSE_NOTES.md.
 # ─────────────────────────────────────────────────────────────────────────────
 
 CI_PROFILES = {
@@ -382,22 +279,7 @@ CI_PROFILES = {
 
 
 def ci_vocoder(audio: np.ndarray, sr=SR, profile="generic") -> np.ndarray:
-    """
-    Brand-aware N-channel CI vocoder.
-
-    profile : one of "cochlear", "medel", "ab", "generic"
-
-    Key parameters per profile — see CI_PROFILES dict above for full detail.
-
-    What each parameter does to what you hear:
-      n_channels / n_active : more channels = better frequency resolution
-                              fewer = harder to separate speech from noise
-      fmin                  : lower = more bass (MED-EL covers bass better)
-      env_cutoff            : 160 Hz = CI-like sluggish envelope
-                              400 Hz = hearing-aid-like faster envelope
-      fine_structure_channels: >0 means low-frequency pitch cues survive
-                              (MED-EL FSP only) — bass sounds more natural
-    """
+    """Brand-aware N-channel CI vocoder; profile is one of cochlear/medel/ab/generic, params in CI_PROFILES."""
     p          = CI_PROFILES[profile]
     n_channels = p["n_channels"]
     n_active   = p["n_active"]
@@ -409,7 +291,7 @@ def ci_vocoder(audio: np.ndarray, sr=SR, profile="generic") -> np.ndarray:
     rng = np.random.default_rng(42)
     nyq = sr / 2.0
 
-    # Log-spaced channel edges — matches the cochlear tonotopic frequency map
+    # Log-spaced channel edges, matches the cochlear tonotopic frequency map
     edges   = np.logspace(np.log10(fmin), np.log10(fmax), n_channels + 1)
     audio64 = audio.astype(np.float64)
     t       = np.arange(len(audio64)) / sr
@@ -445,19 +327,15 @@ def ci_vocoder(audio: np.ndarray, sr=SR, profile="generic") -> np.ndarray:
                                btype='bandpass', output='sos')
         band = channel_bands[i]
 
-        # ── Envelope extraction ───────────────────────────────────────────
         env = np.abs(band)
         sos_lp = signal.butter(2, env_cutoff / nyq, btype='low', output='sos')
         env = np.maximum(signal.sosfilt(sos_lp, env), 0)
 
-        # ── Carrier selection ─────────────────────────────────────────────
         if i < n_fs:
-            # MED-EL FSP: sinusoidal carrier at channel centre frequency
-            # This preserves temporal fine structure — pitch cues survive
-            fc = np.sqrt(fl * fh)       # geometric mean = perceptual centre
+            fc = np.sqrt(fl * fh)       # MED-EL FSP: sinusoidal carrier preserves pitch
             carrier = np.sin(2 * np.pi * fc * t)
         else:
-            # Standard noise-band carrier (envelope-only, no pitch)
+            # Standard noise-band carrier, envelope only, no pitch
             carrier = signal.sosfilt(sos_bp, rng.standard_normal(len(audio64)))
             carrier_rms = np.sqrt(np.mean(carrier ** 2)) + 1e-12
             carrier /= carrier_rms
@@ -468,7 +346,7 @@ def ci_vocoder(audio: np.ndarray, sr=SR, profile="generic") -> np.ndarray:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 4 — OBJECTIVE METRICS
+# SECTION 4: OBJECTIVE METRICS
 # ─────────────────────────────────────────────────────────────────────────────
 
 def snr_db(clean: np.ndarray, mixture: np.ndarray) -> float:
@@ -485,7 +363,7 @@ def envelope_correlation(clean: np.ndarray, processed: np.ndarray,
                           sr=SR, n_bands=16, fmin=100, fmax=8000) -> float:
     """
     Mean Pearson correlation of temporal envelopes across frequency bands.
-    Measures how well the processed signal preserves the speech envelope —
+    Measures how well the processed signal preserves the speech envelope,
     the primary intelligibility cue for CI users.
     1.0 = perfect envelope preservation, 0.0 = no correlation.
     """
@@ -520,7 +398,7 @@ def try_stoi(clean, test, sr):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SECTION 5 — MAIN
+# SECTION 5: MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _rms(x):      return np.sqrt(np.mean(x.astype(np.float64) ** 2))
@@ -577,7 +455,7 @@ def run(out_dir, use_dnn=True, audio_paths=None):
     else:
         print("\n[3/6] Skipping DNN stage (use_dnn=False) ...")
 
-    # ── CI vocoder — all four brand profiles ─────────────────────────────────
+    # CI vocoder: all four brand profiles
     print("\n[4/6] Applying CI vocoder (4 brand profiles) ...")
     print("      (each brand in its own subfolder)\n")
 
@@ -625,50 +503,23 @@ def run(out_dir, use_dnn=True, audio_paths=None):
         print(line)
 
     print(f"\n{bar}")
-    print("LISTENING TEST")
+    print("LISTENING TEST (full brand notes in VERBOSE_NOTES.md)")
     print(bar)
     dnn_line = ("    8_vocoded_wiener_dnn.wav   <- Wiener filter + DNN postfilter\n"
                 if wiener_dnn is not None else
-                "    (DNN stage skipped — run with the ml_export venv's python to include it)\n")
+                "    (DNN stage skipped, run via the ml_export venv's python to include it)\n")
     print(f"""
-  Four subfolders — each simulates a different CI brand:
+  Brand folders: cochlear (most stripped-down), medel (most natural bass),
+  ab (most generous), generic (published-paper benchmark).
 
-    cochlear/   Cochlear Nucleus — ACE strategy, 8 active channels
-                Most common brand worldwide. Sounds most "robotic" because
-                only the 8 highest-energy frequency bands are active at any
-                moment. Low-frequency channels often silent.
-
-    medel/      MED-EL SONNET — FSP strategy, 12 channels
-                Lowest 3 channels use a sinusoidal carrier instead of noise.
-                This preserves pitch information in the bass — male vs female
-                voices sound more distinct. Wider frequency range (down to 70 Hz).
-
-    ab/         Advanced Bionics Naida CI — HiRes, 16 channels
-                All 16 channels always active. Most generous simulation.
-                Closest to what a good AB user experiences.
-
-    generic/    Standard research vocoder (16 channels, 100-8000 Hz)
-                What the published papers use. Not brand-specific.
-                Our benchmark condition.
-
-  In each folder, listen in this order:
+  Listen in order per folder:
     5_vocoded_clean.wav          <- best case (no noise)
     6_vocoded_noisy.wav          <- no processing (noise at 0 dB SNR)
     7_vocoded_wiener_only.wav    <- Wiener filter only (current live app)
 {dnn_line}
-  All files sound robotic. That is correct — the vocoder keeps only
-  the slow amplitude envelope of each frequency band. The question is
-  whether each later file is more intelligible than the one before it.
-
-  Key observation: the MED-EL folder will sound most natural in the
-  bass. The Cochlear folder will sound most stripped-down. This
-  matches real-world reports from CI users across brands.
-
-  IMPORTANT: the Wiener+DNN condition uses the pretrained Conv-TasNet
-  checkpoint (Keles 2022) applied OFFLINE to a whole file. It previews what
-  a trained DNN postfilter idea could sound like — it is NOT a preview of
-  the live app's real-time behaviour, since this checkpoint cannot run
-  causally on a live microphone stream (see project notes on GlobLN).
+  All files sound robotic by design (envelope-only). Wiener+DNN is an
+  offline preview only, not a preview of live app behavior (see GlobLN
+  notes).
 """)
     print(f"  Output saved to: {out_dir}")
     print(f"{bar}\n")

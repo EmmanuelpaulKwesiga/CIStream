@@ -11,9 +11,7 @@ final class SessionRecord {
     var timestamp:          Date
     var durationSeconds:    Double
 
-    // Estimated acoustic context for this session (signal level vs. tracked noise
-    // floor — see DSPProcessor.trackLevel). nil when a session is too short for the
-    // ~200 ms noise-floor calibration to complete.
+    // Estimated acoustic context; nil if the session was too short to calibrate.
     var estimatedSNRdB:     Float?
     var noiseFloorDB:       Float?
     var minSNRdB:           Float?

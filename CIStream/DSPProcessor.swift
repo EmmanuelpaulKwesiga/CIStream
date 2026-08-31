@@ -33,12 +33,8 @@ final class DSPProcessor {
     nonisolated(unsafe) private var noiseFrames = 0
     nonisolated(unsafe) private var gainSmooth  = [Float](repeating: 1,    count: 512)
 
-    // MARK: – Session-level SNR estimation (broadband, time-domain)
-    // Independent of the STFT gain path above: runs on every buffer regardless of
-    // suppressionStrength, so a session still yields an SNR estimate with suppression
-    // off (needed for with/without-processing comparison). This is an ESTIMATE —
-    // signal level vs. a tracked noise floor from the first ~200 ms — not a
-    // lab-grade ground-truth SNR (that requires separately known clean/noise signals).
+    // MARK: – Session-level SNR estimation (broadband, time-domain, independent of gain path)
+    // Estimate only, not lab-grade ground truth. See VERBOSE_NOTES.md for the full rationale.
     private let levelCalibrationTarget = 35   // ~200 ms at 256-sample hop, matches noiseTarget
     nonisolated(unsafe) private var levelCalFrames        = 0
     nonisolated(unsafe) private var noiseFloorLinPowSum: Double = 0
@@ -67,8 +63,7 @@ final class DSPProcessor {
 
     // MARK: – Session-level SNR estimation API
 
-    /// Feed one buffer's broadband RMS level (dBFS). Call on every input buffer,
-    /// regardless of suppressionStrength — this is independent of the gain path.
+    /// Feed one buffer's broadband RMS level (dBFS), independent of the gain path.
     nonisolated func trackLevel(_ levelDB: Float) {
         if levelCalFrames < levelCalibrationTarget {
             noiseFloorLinPowSum += Double(powf(10, levelDB / 10))
@@ -126,7 +121,7 @@ final class DSPProcessor {
               let dst = out.floatChannelData?[0] else { return input }
         out.frameLength = input.frameLength
 
-        // Undersized buffer — copy through
+        // Undersized buffer: copy through
         guard frames >= hop else {
             memcpy(dst, src, frames * MemoryLayout<Float>.stride)
             return out
@@ -199,8 +194,7 @@ final class DSPProcessor {
             }
 
             // 6c. High-frequency emphasis (treble shelf above 1 kHz) ───────────
-            // Boosts consonant energy: /s/, /f/, /t/ — the sounds CI users lose
-            // first due to basal electrode coverage limits.
+            // Boosts consonant energy (/s/, /f/, /t/), lost first to basal electrode limits.
             let treble = parameters.trebleBoost
             if treble > 0.01 {
                 let sr      = Float(input.format.sampleRate)
