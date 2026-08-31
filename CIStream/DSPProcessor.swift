@@ -34,7 +34,7 @@ final class DSPProcessor {
     nonisolated(unsafe) private var gainSmooth  = [Float](repeating: 1,    count: 512)
 
     // MARK: – Session-level SNR estimation (broadband, time-domain, independent of gain path)
-    // Estimate only, not lab-grade ground truth. See VERBOSE_NOTES.md for the full rationale.
+    // Broadband estimate. Full rationale in VERBOSE_NOTES.md.
     private let levelCalibrationTarget = 35   // ~200 ms at 256-sample hop, matches noiseTarget
     nonisolated(unsafe) private var levelCalFrames        = 0
     nonisolated(unsafe) private var noiseFloorLinPowSum: Double = 0

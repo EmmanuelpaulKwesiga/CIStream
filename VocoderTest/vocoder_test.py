@@ -64,7 +64,7 @@ def _load_conv_tasnet():
 
 
 def conv_tasnet_denoise(audio: np.ndarray, sr: int = SR) -> np.ndarray:
-    """Run audio through Conv-TasNet, resampling sr -> 16k -> sr; uses numpy_separate, not a raw model() call, since that skips a required output rescale."""
+    """Run audio through Conv-TasNet, resampling sr -> 16k -> sr; numpy_separate() applies the required output rescale."""
     # _load_conv_tasnet() raises a clear RuntimeError if torch/asteroid are
     # missing; must happen before any other torch-dependent import below.
     model = _load_conv_tasnet()
@@ -169,7 +169,7 @@ def mix_at_snr(speech: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarr
 
 def wiener_filter(noisy: np.ndarray, sr=SR,
                   noise_est_ms=200, strength=0.80) -> np.ndarray:
-    """Matches DSPProcessor.swift frame-for-frame, including gain smoothing across frames, which is what stops musical noise; strength 0=passthrough, 0.8=default, 1.0=aggressive."""
+    """Matches DSPProcessor.swift frame-for-frame; gain smoothing across frames prevents musical noise. Strength: 0=passthrough, 0.8=default, 1.0=aggressive."""
     n   = 1024
     hop = 256
     h   = n // 2
@@ -225,7 +225,7 @@ def wiener_filter(noisy: np.ndarray, sr=SR,
         out_ring[:-hop] = out_ring[hop:]
         out_ring[-hop:] = 0
 
-    cola_scale = 2.0   # Hann at 75% overlap sums to 2.0, not 1.0; verified empirically.
+    cola_scale = 2.0   # Hann COLA sum at 75% overlap, verified empirically.
     settle_delay = n - hop   # OLA group delay, verified via cross-correlation.
     start = n + settle_delay
     result = out[start:start + len(noisy)] / cola_scale
@@ -509,17 +509,16 @@ def run(out_dir, use_dnn=True, audio_paths=None):
                 if wiener_dnn is not None else
                 "    (DNN stage skipped, run via the ml_export venv's python to include it)\n")
     print(f"""
-  Brand folders: cochlear (most stripped-down), medel (most natural bass),
-  ab (most generous), generic (published-paper benchmark).
+  Brand folders: cochlear (stripped-down), medel (natural bass),
+  ab (generous), generic (published-paper benchmark).
 
   Listen in order per folder:
-    5_vocoded_clean.wav          <- best case (no noise)
-    6_vocoded_noisy.wav          <- no processing (noise at 0 dB SNR)
-    7_vocoded_wiener_only.wav    <- Wiener filter only (current live app)
+    5_vocoded_clean.wav          <- best case, no noise
+    6_vocoded_noisy.wav          <- no processing, 0 dB SNR
+    7_vocoded_wiener_only.wav    <- Wiener filter only, current live app
 {dnn_line}
-  All files sound robotic by design (envelope-only). Wiener+DNN is an
-  offline preview only, not a preview of live app behavior (see GlobLN
-  notes).
+  Envelope-only output sounds robotic by design. Wiener+DNN previews
+  offline processing; see GlobLN notes for live app behavior.
 """)
     print(f"  Output saved to: {out_dir}")
     print(f"{bar}\n")
