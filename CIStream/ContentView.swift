@@ -256,7 +256,7 @@ struct ContentView: View {
                     Image(systemName: "timer")
                         .font(.caption2)
                         .foregroundStyle(.orange)
-                    Text("Calibrating — stay in background noise (not silence) for 0.2 s")
+                    Text("Calibrating: hold your position in ambient noise for 0.2 s")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

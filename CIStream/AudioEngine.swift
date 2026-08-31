@@ -60,7 +60,7 @@ final class AudioEngine {
     var isRunning: Bool { status == .running }
 
     // MARK: - Audio objects (audio-thread accessible)
-    // avEngine and player are not Sendable so we mark them nonisolated(unsafe).
+    // avEngine and player lack Sendable conformance, marked nonisolated(unsafe).
     // processor is a Sendable final class — no annotation needed.
 
     nonisolated(unsafe) private let avEngine = AVAudioEngine()
