@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CIStream — Progress Update</title>
+<style>
+  :root {
+    --bg: #0f1115; --fg: #e8e8e8; --accent: #6fb1ff; --dim: #9aa0a6;
+    --code-bg: #1a1d23; --border: #2a2e37;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg); color: var(--fg);
+  }
+  .slide {
+    display: none; min-height: 100vh; padding: 6vh 8vw;
+    flex-direction: column; justify-content: center;
+  }
+  .slide.active { display: flex; }
+  h1 { font-size: 2.4rem; margin: 0 0 0.3em; color: var(--accent); }
+  h2 { font-size: 1.9rem; margin: 0 0 0.6em; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+  h3 { font-size: 1.1rem; color: var(--dim); margin: 1.2em 0 0.4em; }
+  p, li { font-size: 1.15rem; line-height: 1.5; }
+  ul { padding-left: 1.2em; }
+  .subtitle { color: var(--dim); font-size: 1.3rem; }
+  .meta { color: var(--dim); font-size: 1rem; margin-top: 2em; }
+  code, pre { font-family: "SF Mono", Menlo, Consolas, monospace; }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 1em 1.2em; font-size: 0.95rem; overflow-x: auto; line-height: 1.45;
+  }
+  .label { display: inline-block; background: var(--border); color: var(--accent);
+    font-size: 0.75rem; padding: 0.15em 0.6em; border-radius: 4px; margin-bottom: 0.6em; }
+  table { border-collapse: collapse; font-size: 1.05rem; margin: 0.8em 0; }
+  th, td { border: 1px solid var(--border); padding: 0.5em 1em; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--accent); }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5em; align-items: start; }
+  .audio-row { display: flex; align-items: center; gap: 1em; margin: 0.6em 0; }
+  .audio-row span { width: 220px; font-size: 1rem; }
+  audio { flex: 1; height: 32px; }
+  .nav {
+    position: fixed; bottom: 18px; right: 24px; color: var(--dim);
+    font-size: 0.9rem; user-select: none;
+  }
+  .progress { position: fixed; top: 0; left: 0; height: 3px; background: var(--accent); transition: width 0.2s; }
+  .note { color: var(--dim); font-size: 0.95rem; margin-top: 0.8em; }
+  @media print {
+    .slide { display: flex !important; page-break-after: always; min-height: 95vh; }
+    .nav, .progress { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="progress" id="progress"></div>
+
+<div class="slide active">
+  <h1>CIStream</h1>
+  <p class="subtitle">Live noise suppression preprocessing for cochlear implant users</p>
+  <p class="meta">Emmanuel Paul Kwesiga &middot; Supervisor: Prof. Tim J&uuml;rgens &middot; Progress update</p>
+</div>
+
+<div class="slide">
+  <h2>Goal</h2>
+  <ul>
+    <li>Cochlear implant (CI) speech processors struggle in background noise (restaurants, traffic, competing talkers)</li>
+    <li>CIStream sits in front of the CI processor: it takes the live microphone signal, suppresses noise, and passes the cleaned signal onward</li>
+    <li>Must run in real time, on-device, on an iPhone — no offline batch processing, no waiting for future audio</li>
+  </ul>
+</div>
+
+<div class="slide">
+  <h2>Current pipeline (live, working)</h2>
+  <pre>Microphone → STFT (1024-sample window, 256-sample hop, Hann) →
+  Wiener gain per frequency bin (calibrated on first ~200 ms of noise) →
+  Spectral contrast enhancement + treble shelf →
+  ISTFT / overlap-add → CI speech processor</pre>
+  <ul>
+    <li>Implemented in <code>DSPProcessor.swift</code>, runs on-device in the live app</li>
+    <li>Every stage is causal: each output frame depends only on the current and past frames</li>
+  </ul>
+</div>
+
+<div class="slide">
+  <h2>What "causal" means here</h2>
+  <ul>
+    <li>A causal system produces frame <em>t</em> using only frames &le; <em>t</em></li>
+    <li>A non-causal system needs frames from the future, or global statistics over an entire recording, before it can produce any output</li>
+    <li>Live audio has no future: causality is a hard requirement, not an optimization</li>
+  </ul>
+  <p class="note">This is the reason the pretrained DNN we tested offline cannot run in the live app yet.</p>
+</div>
+
+<div class="slide">
+  <h2>Code: why the pretrained DNN is non-causal</h2>
+  <div class="label">asteroid/masknn/norms.py — Global Layer Norm</div>
+  <pre>class GlobLN(_LayerNorm):
+    def forward(self, x, EPS=1e-8):
+        # normalizes over channel AND time dimensions together
+        value = _glob_norm(x, eps=EPS)     # mean/var over the WHOLE clip
+        return self.apply_gain_and_bias(value)</pre>
+  <p>Every layer in the Conv-TasNet checkpoint we use (cankeles/ConvTasNet_WHAMR_enhsingle_16k) is confirmed to be GlobLN &mdash; verified by walking <code>model.named_modules()</code>. Mean and variance are computed across the entire input, so frame 1's output depends on frame 30,000. It needs the whole recording before it can start.</p>
+</div>
+
+<div class="slide">
+  <h2>Code: the causal alternative already in the library</h2>
+  <div class="label">asteroid/masknn/norms.py — Cumulative Layer Norm</div>
+  <pre>class CumLN(_LayerNorm):
+    def forward(self, x, EPS=1e-8):
+        cum_sum = torch.cumsum(x.sum(1, keepdim=True), dim=-1)
+        cum_pow_sum = torch.cumsum(x.pow(2).sum(1, keepdim=True), dim=-1)
+        cnt = torch.arange(chan, chan * (spec_len + 1), chan) ...
+        cum_mean = cum_sum / cnt
+        cum_var  = cum_pow_sum / cnt - cum_mean.pow(2)
+        return self.apply_gain_and_bias((x - cum_mean) / (cum_var + EPS).sqrt())</pre>
+  <p><code>cumsum</code> only accumulates up to the current index &mdash; causal by construction. Asteroid ships this class, but the checkpoint we loaded was trained with GlobLN, not CumLN. Using it live would need retraining, not just a config flag.</p>
+</div>
+
+<div class="slide">
+  <h2>Code: our own causal filter, already live</h2>
+  <div class="label">CIStream/DSPProcessor.swift — process(_:)</div>
+  <pre>// Slide analysis window: drop oldest hop, append new hop
+memmove(base, base + hop, (n - hop) * stride)
+memcpy(base + (n - hop), src + srcOff, hop * stride)
+
+// Wiener gain, current frame only, blended with previous frame's gain
+let raw = max(1.0 - strength * noisePow[k] / max(power[k], 1e-10), floor)
+gainSmooth[k] = smoothing * gainSmooth[k] + (1 - smoothing) * raw</pre>
+  <p>Noise estimate is fixed after the first ~200 ms; every later frame's gain comes from that fixed estimate plus the current frame's power. Nothing here ever looks ahead. This is our working example of a causal design.</p>
+</div>
+
+<div class="slide">
+  <h2>Proposed: causal GRU postfilter</h2>
+  <div class="label">Not yet implemented — design sketch</div>
+  <pre>class CausalGRUPostfilter(nn.Module):
+    def __init__(self, n_bands=32, hidden=48):
+        self.gru = nn.GRU(n_bands, hidden, batch_first=True)
+        self.out = nn.Linear(hidden, n_bands)
+
+    def forward(self, band_energies, hidden_state=None):
+        # one frame in, one frame out, state carried to the next call
+        gru_out, hidden_state = self.gru(band_energies, hidden_state)
+        gain = torch.sigmoid(self.out(gru_out))
+        return gain, hidden_state</pre>
+  <p>Modeled on RNNoise (Valin): ~85k parameters, per-band gain output, one frame at a time with a carried hidden state. Causal by construction, small enough to run on-device. The blocker is training data, not architecture.</p>
+</div>
+
+<div class="slide">
+  <h2>Offline evaluation (synthetic test signal)</h2>
+  <table>
+    <tr><th>Condition</th><th>SNR (dB)</th><th>Envelope corr.</th><th>STOI</th></tr>
+    <tr><td>Noisy, no processing</td><td>1.90</td><td>0.548</td><td>0.769</td></tr>
+    <tr><td>Wiener only (live app)</td><td>6.81</td><td>0.578</td><td>0.760</td></tr>
+    <tr><td>Wiener + pretrained DNN</td><td>6.40</td><td>0.406</td><td>0.630</td></tr>
+  </table>
+  <p class="note">Synthetic speech + cafeteria noise, 0 dB input SNR, not real recorded speech. The pretrained DNN reduces envelope correlation and STOI here: it was trained on WHAMR at 16 kHz, not on this noise type, and applying a generic off-the-shelf checkpoint does not transfer cleanly. This is the case for training our own model instead of adopting a pretrained one as-is.</p>
+</div>
+
+<div class="slide">
+  <h2>Listen: Wiener-only vs Wiener+DNN</h2>
+  <p>Raw signal, before CI vocoding:</p>
+  <div class="audio-row"><span>Clean speech</span><audio controls src="audio/1_clean_speech.wav"></audio></div>
+  <div class="audio-row"><span>Noisy, 0 dB SNR</span><audio controls src="audio/2_noisy_0dBSNR.wav"></audio></div>
+  <div class="audio-row"><span>Wiener only (no DNN)</span><audio controls src="audio/3_wiener_only.wav"></audio></div>
+  <div class="audio-row"><span>Wiener + DNN</span><audio controls src="audio/4_wiener_dnn.wav"></audio></div>
+  <p class="note">Same four conditions run through a CI vocoder simulation (generic 16-channel profile), i.e. what a CI listener would perceive:</p>
+  <div class="audio-row"><span>Vocoded, clean</span><audio controls src="audio/generic/5_vocoded_clean.wav"></audio></div>
+  <div class="audio-row"><span>Vocoded, noisy</span><audio controls src="audio/generic/6_vocoded_noisy.wav"></audio></div>
+  <div class="audio-row"><span>Vocoded, Wiener only</span><audio controls src="audio/generic/7_vocoded_wiener_only.wav"></audio></div>
+  <div class="audio-row"><span>Vocoded, Wiener + DNN</span><audio controls src="audio/generic/8_vocoded_wiener_dnn.wav"></audio></div>
+  <p class="note">Cochlear, MED-EL, and Advanced Bionics brand-profile versions are in the accompanying audio folder.</p>
+</div>
+
+<div class="slide">
+  <h2>Next steps</h2>
+  <ul>
+    <li>Design and train a causal GRU postfilter to replace the offline DNN preview, deployable in the live app</li>
+    <li>Source a speech + noise training corpus (see questions)</li>
+    <li>Record real environments with an iPhone: restaurants, cafeterias, streets, bounced into Logic Pro and exported at 16-bit / 44.1 kHz, to build a noise-only corpus matching our actual target scenes</li>
+    <li>Mix that noise with existing clean speech (OLSA sentences) at controlled SNRs for training/evaluation, the same way the current test bench mixes signals</li>
+    <li>Retrain and re-evaluate against the same SNR / envelope-correlation / STOI metrics</li>
+  </ul>
+</div>
+
+<div class="slide">
+  <h2>Questions for Prof. J&uuml;rgens</h2>
+  <ul>
+    <li>Does your group already have speech + noise corpora we could use or adapt, from the Schulz et al. study or elsewhere?</li>
+    <li>Which corpora would you recommend for this task? Candidates we're aware of: WHAM!/WHAMR! (the noise set the pretrained checkpoint itself was trained on, recorded in real cafes/restaurants/bars), the DNS Challenge noise set, DEMAND, VoiceBank+DEMAND</li>
+    <li>Is recording our own real-world noise (restaurant, street, cafeteria) with an iPhone, bounced into Logic Pro at 16-bit/44.1 kHz, a methodologically sound way to build or extend a noise corpus? Any concerns about iPhone mic response, built-in iOS noise suppression, or lack of a synchronized clean reference?</li>
+    <li>Any guidance on minimum corpus size (hours of audio) needed to train a small causal GRU model at this scale?</li>
+  </ul>
+</div>
+
+<div class="nav" id="nav">1 / 12</div>
+
+<script>
+  const slides = document.querySelectorAll('.slide');
+  let i = 0;
+  function show(n) {
+    slides[i].classList.remove('active');
+    i = (n + slides.length) % slides.length;
+    slides[i].classList.add('active');
+    document.getElementById('nav').textContent = (i + 1) + ' / ' + slides.length;
+    document.getElementById('progress').style.width = ((i + 1) / slides.length * 100) + '%';
+  }
+  document.addEventListener('keydown', e => {
+    if (['ArrowRight', ' ', 'PageDown'].includes(e.key)) { show(i + 1); e.preventDefault(); }
+    if (['ArrowLeft', 'PageUp'].includes(e.key)) { show(i - 1); e.preventDefault(); }
+  });
+  document.addEventListener('click', e => {
+    if (e.target.tagName !== 'AUDIO') show(i + 1);
+  });
+  show(0);
+</script>
+
+</body>
+</html>
