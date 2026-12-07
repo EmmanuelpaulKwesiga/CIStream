@@ -110,7 +110,8 @@ final class DSPProcessor {
 
     nonisolated func process(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
         let strength = parameters.suppressionStrength
-        guard strength > 0.01,
+        // Bypass only when all three stages are off; each stage works on its own.
+        guard strength > 0.01 || parameters.sceDepth > 0.01 || parameters.trebleBoost > 0.01,
               let src   = input.floatChannelData?[0],
               let setup = fftSetup else { return input }
 

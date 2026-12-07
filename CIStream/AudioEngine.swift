@@ -13,6 +13,9 @@ struct PendingSession: Identifiable {
     let noiseFloorDB:       Float?
     let minSNRdB:           Float?
     let maxSNRdB:           Float?
+    let mode:               String
+    let outputGainDB:       Float
+    let takeID:             String?
 }
 
 @Observable
@@ -49,6 +52,15 @@ final class AudioEngine {
     }
     var pendingSession: PendingSession? = nil
 
+    // Recording of takes (mic input + streamed output) for offline SI-SNR analysis
+    var recordTakes = false
+    var takeType: TakeType = .mix
+    private(set) var recordingTakeID: String? = nil
+    private(set) var takeCount = TakeRecorder.takeCount
+    private(set) var recordError: String? = nil
+    var isRecordingTake: Bool { recordingTakeID != nil }
+    private var currentTake: TakeInfo? = nil
+
     private var sessionStart: Date? = nil
 
     var suppressionStrength: Float = 0 {
@@ -83,6 +95,7 @@ final class AudioEngine {
     private              let tasnet          = ConvTasNetProcessor()
     private              let output          = OutputStage()
     private              let modeBox         = ModeBox()
+    private              let recorder        = TakeRecorder()
 
     // MARK: - Notification observer tokens
     // Held in a plain (nonisolated) box so deinit can remove them
@@ -106,6 +119,7 @@ final class AudioEngine {
         do {
             try activateSession()
             try buildGraph()
+            startTakeIfNeeded()
             try avEngine.start()
             player.play()
             status       = .running
@@ -118,7 +132,31 @@ final class AudioEngine {
                 ? "Cannot start during a phone call"
                 : error.localizedDescription
             status = .error(msg)
+            if let t = currentTake {
+                _ = recorder.stop()
+                try? FileManager.default.removeItem(at: TakeRecorder.folder.appendingPathComponent(t.inputFile))
+                try? FileManager.default.removeItem(at: TakeRecorder.folder.appendingPathComponent(t.outputFile))
+                currentTake = nil
+                recordingTakeID = nil
+            }
         }
+    }
+
+    private func startTakeIfNeeded() {
+        recordError = nil
+        guard recordTakes else { return }
+        let rate = avEngine.inputNode.outputFormat(forBus: 0).sampleRate
+        let id = TakeRecorder.newID(scene: currentScene.rawValue,
+                                    mode: processingMode.rawValue, type: takeType)
+        guard recorder.start(id: id, sampleRate: rate) else {
+            recordError = "Could not create the recording files"
+            return
+        }
+        currentTake = TakeInfo(id: id, start: Date(), scene: currentScene.rawValue,
+                               mode: processingMode.rawValue, takeType: takeType,
+                               outputGainDB: outputGainDB, suppression: suppressionStrength,
+                               sceDepth: sceDepth, trebleBoost: trebleBoost, sampleRate: rate)
+        recordingTakeID = id
     }
 
     func stop() {
@@ -131,8 +169,22 @@ final class AudioEngine {
 
         let duration = Date().timeIntervalSince(sessionStart ?? Date())
         sessionStart = nil
-        if duration >= 5 {
-            let snr = processor.sessionSNRSummary()
+        let snr = processor.sessionSNRSummary()
+
+        var takeID: String? = nil
+        var referenceTake = false              // speech-only / noise-only takes are not rated
+        if var t = currentTake {
+            referenceTake = t.takeType != .mix
+            t.durationSeconds = recorder.stop()
+            t.outputGainDB = outputGainDB
+            TakeRecorder.appendToManifest(t, estimatedSNRdB: snr.meanSNRdB)
+            takeID = t.id
+            takeCount = TakeRecorder.takeCount
+            currentTake = nil
+            recordingTakeID = nil
+        }
+
+        if duration >= 5 && !referenceTake {
             pendingSession = PendingSession(
                 scene:               currentScene.rawValue,
                 suppressionStrength: suppressionStrength,
@@ -142,12 +194,21 @@ final class AudioEngine {
                 estimatedSNRdB:      snr.meanSNRdB,
                 noiseFloorDB:        snr.noiseFloorDB,
                 minSNRdB:            snr.minSNRdB,
-                maxSNRdB:            snr.maxSNRdB
+                maxSNRdB:            snr.maxSNRdB,
+                mode:                processingMode.rawValue,
+                outputGainDB:        outputGainDB,
+                takeID:              takeID
             )
         }
     }
 
     func clearPendingSession() { pendingSession = nil }
+
+    func deleteAllTakes() {
+        guard !isRunning else { return }
+        TakeRecorder.deleteAll()
+        takeCount = 0
+    }
 
     // MARK: - Private — session
 
@@ -179,6 +240,7 @@ final class AudioEngine {
         let tasnetRef    = tasnet
         let outputRef    = output
         let modeRef      = modeBox
+        let recorderRef  = recorder
 
         input.installTap(onBus: 0, bufferSize: 256, format: format) { buffer, _ in
             let level     = AudioEngine.rmsDB(buffer)
@@ -189,7 +251,9 @@ final class AudioEngine {
             case .wiener:      processed = processorRef.process(buffer)
             case .convTasNet:  processed = tasnetRef.process(buffer)
             }
-            playerRef.scheduleBuffer(outputRef.process(processed))
+            let streamed = outputRef.process(processed)
+            playerRef.scheduleBuffer(streamed)
+            recorderRef.write(input: buffer, output: streamed)
             let modelMS = tasnetRef.modelMSPerChunk
             let limDB   = outputRef.limiterReductionDB
             Task { @MainActor [weak self] in

@@ -17,6 +17,10 @@ final class SessionRecord {
     var minSNRdB:           Float?
     var maxSNRdB:           Float?
 
+    var mode:               String = "Wiener"
+    var outputGainDB:       Float = 0
+    var takeID:             String? = nil
+
     init(scene: String,
          suppressionStrength: Float,
          sceDepth: Float,
@@ -26,7 +30,10 @@ final class SessionRecord {
          estimatedSNRdB: Float? = nil,
          noiseFloorDB: Float? = nil,
          minSNRdB: Float? = nil,
-         maxSNRdB: Float? = nil) {
+         maxSNRdB: Float? = nil,
+         mode: String = "Wiener",
+         outputGainDB: Float = 0,
+         takeID: String? = nil) {
         self.scene               = scene
         self.suppressionStrength = suppressionStrength
         self.sceDepth            = sceDepth
@@ -38,6 +45,9 @@ final class SessionRecord {
         self.noiseFloorDB        = noiseFloorDB
         self.minSNRdB            = minSNRdB
         self.maxSNRdB            = maxSNRdB
+        self.mode                = mode
+        self.outputGainDB        = outputGainDB
+        self.takeID              = takeID
     }
 }
 
@@ -48,7 +58,7 @@ extension [SessionRecord] {
     /// Weight = recency decay × inverse effort (effort 1 → weight 5, effort 5 → weight 1).
     /// Returns nil if no records exist for this scene (caller uses preset defaults).
     func adaptedParameters(for scene: SceneProfile) -> (suppression: Float, sce: Float, treble: Float)? {
-        let matching = filter { $0.scene == scene.rawValue }
+        let matching = filter { $0.scene == scene.rawValue && $0.mode == "Wiener" }
             .sorted { $0.timestamp > $1.timestamp }
             .prefix(15)
 
@@ -76,10 +86,11 @@ extension [SessionRecord] {
     /// CSV string of all records, newest first.
     func exportCSV() -> String {
         let fmt = ISO8601DateFormatter()
-        var csv = "timestamp,scene,suppression,sce_depth,treble_boost,effort_rating,duration_s,"
-        csv += "estimated_snr_db,noise_floor_db,min_snr_db,max_snr_db\n"
+        var csv = "timestamp,scene,mode,output_gain_db,suppression,sce_depth,treble_boost,effort_rating,duration_s,"
+        csv += "estimated_snr_db,noise_floor_db,min_snr_db,max_snr_db,take_id\n"
         for r in sorted(by: { $0.timestamp > $1.timestamp }) {
-            csv += "\(fmt.string(from: r.timestamp)),\(r.scene),"
+            csv += "\(fmt.string(from: r.timestamp)),\(r.scene),\(r.mode),"
+            csv += "\(String(format: "%.1f", r.outputGainDB)),"
             csv += "\(String(format: "%.3f", r.suppressionStrength)),"
             csv += "\(String(format: "%.3f", r.sceDepth)),"
             csv += "\(String(format: "%.3f", r.trebleBoost)),"
@@ -87,7 +98,8 @@ extension [SessionRecord] {
             csv += "\(Self.csvField(r.estimatedSNRdB)),"
             csv += "\(Self.csvField(r.noiseFloorDB)),"
             csv += "\(Self.csvField(r.minSNRdB)),"
-            csv += "\(Self.csvField(r.maxSNRdB))\n"
+            csv += "\(Self.csvField(r.maxSNRdB)),"
+            csv += "\(r.takeID ?? "")\n"
         }
         return csv
     }

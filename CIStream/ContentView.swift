@@ -8,6 +8,7 @@ struct ContentView: View {
     @Query(sort: \SessionRecord.timestamp, order: .reverse) private var sessions: [SessionRecord]
     @State private var showingExport = false
     @State private var exportURL: URL? = nil
+    @State private var confirmDelete = false
 
     var body: some View {
         NavigationStack {
@@ -15,12 +16,15 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     statusCard
                     processingCard
+                    sceneCard
+                    recordingCard
                     routeCard
                     meterCard
-                    sceneCard
-                    snrCard
-                    userAdjCard
-                    pipelineCard
+                    if engine.processingMode == .wiener {
+                        snrCard
+                        userAdjCard
+                        pipelineCard
+                    }
                     historyCard
                 }
                 .padding()
@@ -30,17 +34,13 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if !sessions.isEmpty {
+                    if !sessions.isEmpty || engine.takeCount > 0 {
                         Button {
-                            let csv = sessions.exportCSV()
-                            let url = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("CIStream_Sessions.csv")
-                            try? csv.write(to: url, atomically: true, encoding: .utf8)
-                            exportURL    = url
-                            showingExport = true
+                            exportAll()
                         } label: {
                             Image(systemName: "square.and.arrow.up")
                         }
+                        .disabled(engine.isRunning)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -69,7 +69,10 @@ struct ContentView: View {
                             estimatedSNRdB:      pending.estimatedSNRdB,
                             noiseFloorDB:        pending.noiseFloorDB,
                             minSNRdB:            pending.minSNRdB,
-                            maxSNRdB:            pending.maxSNRdB
+                            maxSNRdB:            pending.maxSNRdB,
+                            mode:                pending.mode,
+                            outputGainDB:        pending.outputGainDB,
+                            takeID:              pending.takeID
                         )
                         modelContext.insert(record)
                         engine.clearPendingSession()
@@ -136,6 +139,7 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(engine.isRecordingTake)
 
             Text(engine.processingMode.detail)
                 .font(.caption2)
@@ -255,7 +259,7 @@ struct ContentView: View {
                 label: "High-Freq Emphasis",
                 icon: "waveform.badge.plus",
                 value: $engine.trebleBoost,
-                hint: "Boosts consonants above 1 kHz — /s/, /f/, /t/ — often clearest gain for CI users"
+                hint: "Boosts consonants above 1 kHz (/s/, /f/, /t/)"
             )
         }
         .padding()
@@ -348,7 +352,7 @@ struct ContentView: View {
                 connector
                 pipelineStage("Effort\nFBK",    icon: "brain.head.profile",    phase: 4, active: true)
             }
-            Text("All 4 stages active. Rate effort after each session to teach the adaptive model.")
+            Text("Rate effort after each session; the Wiener settings per scene adapt to the ratings.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -383,11 +387,12 @@ struct ContentView: View {
     private var sceneCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader("Scene Profile")
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(SceneProfile.allCases) { scene in
                     sceneButton(scene)
                 }
             }
+            .disabled(engine.isRecordingTake)
             Text(engine.currentScene.description)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -416,6 +421,8 @@ struct ContentView: View {
                     .foregroundStyle(selected ? scene.color : Color.secondary)
                 Text(scene.rawValue)
                     .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
             }
             .frame(maxWidth: .infinity)
@@ -424,6 +431,87 @@ struct ContentView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Recording card (takes for offline SI-SNR analysis)
+
+    private var recordingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                sectionHeader("Recording")
+                Spacer()
+                Text("\(engine.takeCount) take\(engine.takeCount == 1 ? "" : "s")")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle(isOn: $engine.recordTakes) {
+                Label("Record mic input and streamed output", systemImage: "waveform.circle")
+                    .font(.subheadline)
+            }
+            .disabled(engine.isRunning)
+
+            if engine.recordTakes {
+                Picker("Take", selection: $engine.takeType) {
+                    ForEach(TakeType.allCases) { t in
+                        Text(t.rawValue).tag(t)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(engine.isRunning)
+
+                Text("Per scene: one take each of speech + noise (per mode), speech only and noise only. Keep the phone in the same position.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let id = engine.recordingTakeID {
+                Label(id, systemImage: "record.circle")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let err = engine.recordError {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            if engine.takeCount > 0 {
+                HStack {
+                    Button {
+                        exportAll()
+                    } label: {
+                        Label("Export all", systemImage: "square.and.arrow.up")
+                            .font(.subheadline)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        confirmDelete = true
+                    } label: {
+                        Label("Delete recordings", systemImage: "trash")
+                            .font(.subheadline)
+                    }
+                }
+                .disabled(engine.isRunning)
+                .confirmationDialog("Delete all \(engine.takeCount) recorded takes?",
+                                    isPresented: $confirmDelete, titleVisibility: .visible) {
+                    Button("Delete", role: .destructive) { engine.deleteAllTakes() }
+                }
+            }
+        }
+        .padding()
+        .card()
+    }
+
+    /// Zips recordings, their manifest and the session ratings, then opens the share sheet.
+    private func exportAll() {
+        if let url = TakeRecorder.exportZip(sessionsCSV: sessions.exportCSV()) {
+            exportURL = url
+            showingExport = true
+        }
     }
 
     // MARK: - Scene pill (nav bar — mirrors current scene)
@@ -452,6 +540,7 @@ struct ContentView: View {
             .foregroundStyle(engine.currentScene.color)
             .clipShape(Capsule())
         }
+        .disabled(engine.isRecordingTake)
     }
 
     // MARK: - Control bar

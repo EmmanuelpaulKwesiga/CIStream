@@ -60,6 +60,28 @@ python tools/ml_export/export_coreml.py --checkpoint best.pt --out CIStream/Conv
 
 (needs the `cistream` training package on the Python path, plus `torch` and `coremltools`.)
 
+## Lab recordings and SI-SNR analysis
+
+With **Recording** switched on, every run saves two time-aligned WAV files (mono, 16-bit, device rate):
+`<take>_input.wav` (microphone) and `<take>_output.wav` (streamed output after gain and limiter),
+plus a row in `recordings.csv` (scene, mode, take type, gain, Wiener settings, duration).
+
+Per lab scene, with the phone in a fixed position:
+
+1. **Speech only**: the scene's speech without noise (reference)
+2. **Noise only**: the scene's noise without speech
+3. **Speech + noise**: once per processing mode (Unprocessed, Wiener, Conv-TasNet), each followed by the effort rating
+
+**Export all** zips the recordings, `recordings.csv` and the effort ratings (`sessions.csv`).
+The files are also visible in the Files app under *On My iPhone → CIStream*.
+
+```bash
+pip install numpy scipy soundfile pystoi
+python tools/lab_analysis/analyze_takes.py <unzipped export folder>
+```
+
+writes `results.csv` with input SNR, SI-SNR in/out/improvement, STOI in/out, processing delay and effort rating per take.
+
 ## Running the offline DNN/Wiener comparison tool
 
 ```bash

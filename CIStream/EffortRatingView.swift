@@ -15,7 +15,7 @@ struct EffortRatingView: View {
                     Text("How hard was it to follow speech?")
                         .font(.headline)
                         .multilineTextAlignment(.center)
-                    Text("Scene: \(pending.scene)  ·  \(durationLabel(pending.durationSeconds))")
+                    Text("\(pending.scene)  ·  \(pending.mode)  ·  \(durationLabel(pending.durationSeconds))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
