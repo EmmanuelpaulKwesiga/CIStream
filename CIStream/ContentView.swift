@@ -14,6 +14,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     statusCard
+                    processingCard
                     routeCard
                     meterCard
                     sceneCard
@@ -106,7 +107,7 @@ struct ContentView: View {
                         .lineLimit(2)
                 } else {
                     Text(engine.isRunning
-                         ? "Audio flowing mic \u{2192} DSP \u{2192} output"
+                         ? "Audio flowing mic \u{2192} \(engine.processingMode.rawValue) \u{2192} output"
                          : "Tap Start to begin preprocessing")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -117,6 +118,64 @@ struct ContentView: View {
                 Label("No mic", systemImage: "mic.slash.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
+            }
+        }
+        .padding()
+        .card()
+    }
+
+    // MARK: - Processing card (mode, output gain, safety limiter)
+
+    private var processingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("Processing")
+
+            Picker("Processing", selection: $engine.processingMode) {
+                ForEach(ProcessingMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(engine.processingMode.detail)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let err = engine.modelError {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if engine.processingMode == .convTasNet && engine.isRunning {
+                let ms = engine.modelMSPerChunk
+                Label(String(format: "Model: %.1f ms per 16 ms of audio", ms),
+                      systemImage: ms < 12 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ms < 12 ? Color.green : (ms < 16 ? Color.orange : Color.red))
+            }
+
+            Divider()
+
+            HStack {
+                Image(systemName: "speaker.wave.2.fill")
+                    .foregroundStyle(.blue)
+                    .frame(width: 24)
+                Text("Output Gain")
+                    .font(.subheadline)
+                Spacer()
+                Text(String(format: "%+.0f dB", engine.outputGainDB))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.blue)
+            }
+            Slider(value: $engine.outputGainDB, in: -12...12, step: 1).tint(.blue)
+            HStack(spacing: 6) {
+                Image(systemName: engine.limiterReductionDB < -0.5 ? "shield.lefthalf.filled" : "shield")
+                    .font(.caption2)
+                    .foregroundStyle(engine.limiterReductionDB < -0.5 ? Color.orange : Color.secondary)
+                Text(engine.limiterReductionDB < -0.5
+                     ? String(format: "Safety limiter active: %.0f dB", engine.limiterReductionDB)
+                     : "Safety limiter: output never exceeds −3 dBFS")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
         }
         .padding()

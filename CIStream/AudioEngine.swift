@@ -33,6 +33,20 @@ final class AudioEngine {
     private(set) var inputPortName  = "—"
     private(set) var outputPortName = "—"
     private(set) var latencyMS: Double = 0
+    private(set) var modelMSPerChunk: Double = 0      // Conv-TasNet compute time per 16 ms chunk
+    private(set) var limiterReductionDB: Float = 0     // safety limiter activity (0 = idle)
+    var modelError: String? { tasnet.loadError }
+    var modelAvailable: Bool { tasnet.isAvailable }
+
+    var processingMode: ProcessingMode = .convTasNet {
+        didSet {
+            modeBox.mode = processingMode
+            if processingMode == .convTasNet { tasnet.resetRequested = true }
+        }
+    }
+    var outputGainDB: Float = 0 {
+        didSet { output.gainDB = outputGainDB }
+    }
     var pendingSession: PendingSession? = nil
 
     private var sessionStart: Date? = nil
@@ -66,13 +80,20 @@ final class AudioEngine {
     nonisolated(unsafe) private let avEngine = AVAudioEngine()
     nonisolated(unsafe) private let player   = AVAudioPlayerNode()
     private              let processor       = DSPProcessor()
+    private              let tasnet          = ConvTasNetProcessor()
+    private              let output          = OutputStage()
+    private              let modeBox         = ModeBox()
 
     // MARK: - Notification observer tokens
     // Held in a plain (nonisolated) box so deinit can remove them
     // without crossing the @MainActor boundary.
     private let tokens = ObserverTokens()
 
-    init() { observeSystemEvents() }
+    init() {
+        if !tasnet.isAvailable { processingMode = .wiener }
+        modeBox.mode = processingMode
+        observeSystemEvents()
+    }
 
     // MARK: - Public API
 
@@ -90,6 +111,7 @@ final class AudioEngine {
             status       = .running
             sessionStart = Date()
             processor.resetSessionSNRStats()
+            tasnet.resetRequested = true
             refreshRouteAndLatency()
         } catch {
             let msg = (error as NSError).code == 561_017_449
@@ -154,14 +176,26 @@ final class AudioEngine {
         // Capture nonisolated references for the audio-thread tap block.
         let playerRef    = player
         let processorRef = processor
+        let tasnetRef    = tasnet
+        let outputRef    = output
+        let modeRef      = modeBox
 
         input.installTap(onBus: 0, bufferSize: 256, format: format) { buffer, _ in
             let level     = AudioEngine.rmsDB(buffer)
             processorRef.trackLevel(level)
-            let processed = processorRef.process(buffer)
-            playerRef.scheduleBuffer(processed)
+            let processed: AVAudioPCMBuffer
+            switch modeRef.mode {
+            case .unprocessed: processed = buffer
+            case .wiener:      processed = processorRef.process(buffer)
+            case .convTasNet:  processed = tasnetRef.process(buffer)
+            }
+            playerRef.scheduleBuffer(outputRef.process(processed))
+            let modelMS = tasnetRef.modelMSPerChunk
+            let limDB   = outputRef.limiterReductionDB
             Task { @MainActor [weak self] in
-                self?.inputLevelDB = level
+                self?.inputLevelDB       = level
+                self?.modelMSPerChunk    = modelMS
+                self?.limiterReductionDB = limDB
             }
         }
     }

@@ -42,6 +42,24 @@ First run on a physical device needs one-time setup: a signing team under
 Signing & Capabilities, and trusting the developer certificate on the
 device (Settings → General → VPN & Device Management).
 
+## Live processing modes
+
+The app switches between three modes while streaming:
+
+- **Unprocessed**: microphone signal passed through.
+- **Wiener**: the existing Wiener noise suppression (`DSPProcessor.swift`).
+- **Conv-TasNet**: the trained causal Conv-TasNet (`ConvTasNetProcessor.swift`), running as the Core ML model `CIStream/ConvTasNetStream.mlpackage`. Audio is resampled to 16 kHz and processed in 256-sample (16 ms) chunks; the model state is carried between chunks.
+
+All modes go through `OutputStage.swift`: user output gain (−12 to +12 dB) followed by a safety limiter with a −3 dBFS ceiling.
+
+To re-export the model from a training checkpoint:
+
+```bash
+python tools/ml_export/export_coreml.py --checkpoint best.pt --out CIStream/ConvTasNetStream.mlpackage
+```
+
+(needs the `cistream` training package on the Python path, plus `torch` and `coremltools`.)
+
 ## Running the offline DNN/Wiener comparison tool
 
 ```bash
