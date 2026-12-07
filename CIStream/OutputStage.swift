@@ -64,3 +64,18 @@ nonisolated final class OutputStage: @unchecked Sendable {
         return out
     }
 }
+
+/// Frames scheduled on the player but not yet played. Used to drop blocks when
+/// processing falls behind, so the delay cannot build up.
+nonisolated final class PlaybackBacklog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frames = 0
+    private var dropped = 0
+
+    func add(_ n: Int) { lock.lock(); frames += n; lock.unlock() }
+    func done(_ n: Int) { lock.lock(); frames = max(0, frames - n); lock.unlock() }
+    func drop() { lock.lock(); dropped += 1; lock.unlock() }
+    var pending: Int { lock.lock(); defer { lock.unlock() }; return frames }
+    var droppedBlocks: Int { lock.lock(); defer { lock.unlock() }; return dropped }
+    func reset() { lock.lock(); frames = 0; dropped = 0; lock.unlock() }
+}

@@ -38,6 +38,16 @@ final class AudioEngine {
     private(set) var latencyMS: Double = 0
     private(set) var modelMSPerChunk: Double = 0      // Conv-TasNet compute time per 16 ms chunk
     private(set) var limiterReductionDB: Float = 0     // safety limiter activity (0 = idle)
+    private(set) var droppedBlocks = 0                 // blocks skipped because processing fell behind
+
+    /// Model chunk (256 = 16 ms, 512 = 32 ms) and compute units. Changed only while stopped.
+    var modelChunk: Int = 512 {
+        didSet { if !isRunning { tasnet.configure(chunk: modelChunk, compute: modelCompute) } }
+    }
+    var modelCompute: ModelCompute = .cpuGPU {
+        didSet { if !isRunning { tasnet.configure(chunk: modelChunk, compute: modelCompute) } }
+    }
+    var modelChunkMS: Double { Double(tasnet.chunk) / 16.0 }
     var modelError: String? { tasnet.loadError }
     var modelAvailable: Bool { tasnet.isAvailable }
 
@@ -96,6 +106,7 @@ final class AudioEngine {
     private              let output          = OutputStage()
     private              let modeBox         = ModeBox()
     private              let recorder        = TakeRecorder()
+    private              let backlog         = PlaybackBacklog()
 
     // MARK: - Notification observer tokens
     // Held in a plain (nonisolated) box so deinit can remove them
@@ -126,6 +137,7 @@ final class AudioEngine {
             sessionStart = Date()
             processor.resetSessionSNRStats()
             tasnet.resetRequested = true
+            droppedBlocks = 0
             refreshRouteAndLatency()
         } catch {
             let msg = (error as NSError).code == 561_017_449
@@ -241,6 +253,10 @@ final class AudioEngine {
         let outputRef    = output
         let modeRef      = modeBox
         let recorderRef  = recorder
+        let backlogRef   = backlog
+        backlogRef.reset()
+        // Most audio that may wait for playback: 150 ms, at least two blocks.
+        let maxPending = max(Int(format.sampleRate * 0.15), 2 * 256)
 
         input.installTap(onBus: 0, bufferSize: 256, format: format) { buffer, _ in
             let level     = AudioEngine.rmsDB(buffer)
@@ -252,14 +268,22 @@ final class AudioEngine {
             case .convTasNet:  processed = tasnetRef.process(buffer)
             }
             let streamed = outputRef.process(processed)
-            playerRef.scheduleBuffer(streamed)
+            let n = Int(streamed.frameLength)
+            if backlogRef.pending + n > max(maxPending, 2 * n) {
+                backlogRef.drop()                       // behind real time: skip this block
+            } else {
+                backlogRef.add(n)
+                playerRef.scheduleBuffer(streamed) { backlogRef.done(n) }
+            }
             recorderRef.write(input: buffer, output: streamed)
+            let dropped = backlogRef.droppedBlocks
             let modelMS = tasnetRef.modelMSPerChunk
             let limDB   = outputRef.limiterReductionDB
             Task { @MainActor [weak self] in
                 self?.inputLevelDB       = level
                 self?.modelMSPerChunk    = modelMS
                 self?.limiterReductionDB = limDB
+                self?.droppedBlocks      = dropped
             }
         }
     }

@@ -48,15 +48,19 @@ The app switches between three modes while streaming:
 
 - **Unprocessed**: microphone signal passed through.
 - **Wiener**: the existing Wiener noise suppression (`DSPProcessor.swift`).
-- **Conv-TasNet**: the trained causal Conv-TasNet (`ConvTasNetProcessor.swift`), running as the Core ML model `CIStream/ConvTasNetStream.mlpackage`. Audio is resampled to 16 kHz and processed in 256-sample (16 ms) chunks; the model state is carried between chunks.
+- **Conv-TasNet**: the trained causal Conv-TasNet (`ConvTasNetProcessor.swift`), running as the Core ML model `CIStream/ConvTasNetStream.mlpackage`. Audio is resampled to 16 kHz and processed in 256- or 512-sample (16 or 32 ms) chunks; the model state is carried between chunks.
 
 All modes go through `OutputStage.swift`: user output gain (−12 to +12 dB) followed by a safety limiter with a −3 dBFS ceiling.
 
 To re-export the model from a training checkpoint:
 
 ```bash
-python tools/ml_export/export_coreml.py --checkpoint best.pt --out CIStream/ConvTasNetStream.mlpackage
+python tools/ml_export/export_coreml.py --checkpoint best.pt --chunk 256 --out CIStream/ConvTasNetStream.mlpackage
+python tools/ml_export/export_coreml.py --checkpoint best.pt --chunk 512 --out CIStream/ConvTasNetStream512.mlpackage
 ```
+
+The app switches between the 16 ms (256) and 32 ms (512) model and the Core ML compute units while stopped.
+If processing falls behind real time, late output blocks are skipped so the delay stays bounded (at most about 150 ms queued).
 
 (needs the `cistream` training package on the Python path, plus `torch` and `coremltools`.)
 

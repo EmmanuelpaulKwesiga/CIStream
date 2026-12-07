@@ -151,10 +151,29 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
             } else if engine.processingMode == .convTasNet && engine.isRunning {
                 let ms = engine.modelMSPerChunk
-                Label(String(format: "Model: %.1f ms per 16 ms of audio", ms),
-                      systemImage: ms < 12 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                let budget = engine.modelChunkMS
+                Label(String(format: "Model: %.1f ms per %.0f ms of audio", ms, budget),
+                      systemImage: ms < 0.75 * budget ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(ms < 12 ? Color.green : (ms < 16 ? Color.orange : Color.red))
+                    .foregroundStyle(ms < 0.75 * budget ? Color.green : (ms < budget ? Color.orange : Color.red))
+            }
+            if engine.processingMode == .convTasNet {
+                HStack {
+                    Picker("Chunk", selection: $engine.modelChunk) {
+                        Text("16 ms").tag(256)
+                        Text("32 ms").tag(512)
+                    }
+                    Picker("Compute", selection: $engine.modelCompute) {
+                        ForEach(ModelCompute.allCases) { c in Text(c.rawValue).tag(c) }
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(engine.isRunning)
+            }
+            if engine.isRunning && engine.droppedBlocks > 0 {
+                Label("Skipped \(engine.droppedBlocks) late audio blocks", systemImage: "forward.end.fill")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
             }
 
             Divider()
