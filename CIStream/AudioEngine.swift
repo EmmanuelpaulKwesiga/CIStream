@@ -70,6 +70,7 @@ final class AudioEngine {
     private(set) var recordError: String? = nil
     var isRecordingTake: Bool { recordingTakeID != nil }
     private var currentTake: TakeInfo? = nil
+    private var lastRestart = Date.distantPast
 
     private var sessionStart: Date? = nil
 
@@ -126,7 +127,7 @@ final class AudioEngine {
     }
 
     func start() {
-        guard status == .stopped, micPermission == true else { return }
+        guard status != .running, micPermission == true else { return }
         do {
             try activateSession()
             try buildGraph()
@@ -173,9 +174,7 @@ final class AudioEngine {
 
     func stop() {
         guard status == .running else { return }
-        player.stop()
-        avEngine.inputNode.removeTap(onBus: 0)
-        avEngine.stop()
+        teardownGraph()
         status       = .stopped
         inputLevelDB = -80
 
@@ -243,7 +242,7 @@ final class AudioEngine {
         let input  = avEngine.inputNode
         let format = input.outputFormat(forBus: 0)
 
-        avEngine.attach(player)
+        if player.engine == nil { avEngine.attach(player) }
         avEngine.connect(player, to: avEngine.mainMixerNode, format: format)
 
         // Capture nonisolated references for the audio-thread tap block.
@@ -315,8 +314,41 @@ final class AudioEngine {
 
     // MARK: - Private — system notifications
 
+    /// Removes the tap and stops engine and player, in an order that cannot block.
+    private func teardownGraph() {
+        avEngine.inputNode.removeTap(onBus: 0)
+        avEngine.stop()
+        player.stop()
+        backlog.reset()
+    }
+
+    /// Rebuilds the audio graph while a session keeps running, e.g. after earphones
+    /// were plugged in or removed or Bluetooth reconnected (iOS stops the engine then).
+    private func restartGraph() {
+        guard status == .running,
+              Date().timeIntervalSince(lastRestart) > 0.5 else { return }   // no restart loops
+        lastRestart = Date()
+        teardownGraph()
+        do {
+            try activateSession()
+            try buildGraph()
+            try avEngine.start()
+            player.play()
+            tasnet.resetRequested = true
+            refreshRouteAndLatency()
+        } catch {
+            status = .error("Audio restart failed: \(error.localizedDescription)")
+        }
+    }
+
     private func observeSystemEvents() {
         let nc = NotificationCenter.default
+        tokens.config = nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: avEngine, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.restartGraph() }
+        }
         #if os(iOS)
         tokens.route = nc.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -333,7 +365,7 @@ final class AudioEngine {
                 let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                 raw == AVAudioSession.InterruptionType.ended.rawValue
             else { return }
-            Task { @MainActor [weak self] in self?.start() }
+            Task { @MainActor [weak self] in self?.restartGraph() }
         }
         #endif
     }
@@ -346,9 +378,11 @@ final class AudioEngine {
 private final class ObserverTokens {
     var route: NSObjectProtocol?
     var interruption: NSObjectProtocol?
+    var config: NSObjectProtocol?
 
     deinit {
         if let o = route        { NotificationCenter.default.removeObserver(o) }
         if let o = interruption { NotificationCenter.default.removeObserver(o) }
+        if let o = config       { NotificationCenter.default.removeObserver(o) }
     }
 }
