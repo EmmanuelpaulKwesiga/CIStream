@@ -108,6 +108,7 @@ final class AudioEngine {
     private              let modeBox         = ModeBox()
     private              let recorder        = TakeRecorder()
     private              let backlog         = PlaybackBacklog()
+    private              let tapGate         = TapGate()
 
     // MARK: - Notification observer tokens
     // Held in a plain (nonisolated) box so deinit can remove them
@@ -253,11 +254,13 @@ final class AudioEngine {
         let modeRef      = modeBox
         let recorderRef  = recorder
         let backlogRef   = backlog
+        let gateRef      = tapGate
         backlogRef.reset()
         // Most audio that may wait for playback: 150 ms, at least two blocks.
         let maxPending = max(Int(format.sampleRate * 0.15), 2 * 256)
 
         input.installTap(onBus: 0, bufferSize: 256, format: format) { buffer, _ in
+          gateRef.run {
             let level     = AudioEngine.rmsDB(buffer)
             processorRef.trackLevel(level)
             let processed: AVAudioPCMBuffer
@@ -284,7 +287,9 @@ final class AudioEngine {
                 self?.limiterReductionDB = limDB
                 self?.droppedBlocks      = dropped
             }
+          }
         }
+        gateRef.open()
     }
 
     // MARK: - Private — metering
@@ -316,9 +321,10 @@ final class AudioEngine {
 
     /// Removes the tap and stops engine and player, in an order that cannot block.
     private func teardownGraph() {
+        tapGate.close()                          // waits for a running tap block to finish
         avEngine.inputNode.removeTap(onBus: 0)
-        avEngine.stop()
         player.stop()
+        avEngine.stop()
         backlog.reset()
     }
 

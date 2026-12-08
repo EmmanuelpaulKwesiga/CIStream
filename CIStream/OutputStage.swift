@@ -79,3 +79,18 @@ nonisolated final class PlaybackBacklog: @unchecked Sendable {
     var droppedBlocks: Int { lock.lock(); defer { lock.unlock() }; return dropped }
     func reset() { lock.lock(); frames = 0; dropped = 0; lock.unlock() }
 }
+
+/// Lets the audio tap run only while open. Closing waits for a block that is
+/// still running, so Stop never meets a buffer being handed to the player.
+nonisolated final class TapGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+
+    func open() { lock.lock(); isOpen = true; lock.unlock() }
+    /// Waits for a running tap block to finish, then keeps new blocks out.
+    func close() { lock.lock(); isOpen = false; lock.unlock() }
+    func run(_ body: () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        if isOpen { body() }
+    }
+}
