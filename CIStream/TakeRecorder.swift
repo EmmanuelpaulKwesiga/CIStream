@@ -117,19 +117,20 @@ nonisolated final class TakeRecorder: @unchecked Sendable {
 
     // MARK: - Manifest and export (main thread)
 
-    static func appendToManifest(_ t: TakeInfo, estimatedSNRdB: Float?) {
+    static func appendToManifest(_ t: TakeInfo) {
         let header = "take_id,start_time,scene,mode,take_type,output_gain_db,wiener_suppression,"
-                   + "wiener_sce_depth,wiener_treble_boost,sample_rate,duration_s,estimated_input_snr_db,"
+                   + "wiener_sce_depth,wiener_treble_boost,sample_rate,duration_s,"
                    + "input_file,output_file\n"
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let snr = estimatedSNRdB.map { String(format: "%.2f", $0) } ?? ""
+        // Wiener settings only apply in Wiener mode; left empty otherwise.
+        let wiener = t.mode == "Wiener"
+        let w = { (v: Float) in wiener ? String(format: "%.3f", v) : "" }
         let row = [t.id, fmt.string(from: t.start), t.scene, t.mode, t.takeType.tag,
                    String(format: "%.1f", t.outputGainDB),
-                   String(format: "%.3f", t.suppression), String(format: "%.3f", t.sceDepth),
-                   String(format: "%.3f", t.trebleBoost),
+                   w(t.suppression), w(t.sceDepth), w(t.trebleBoost),
                    String(format: "%.0f", t.sampleRate), String(format: "%.2f", t.durationSeconds),
-                   snr, t.inputFile, t.outputFile].joined(separator: ",") + "\n"
+                   t.inputFile, t.outputFile].joined(separator: ",") + "\n"
         let url = manifestURL
         if !FileManager.default.fileExists(atPath: url.path) {
             try? header.write(to: url, atomically: true, encoding: .utf8)

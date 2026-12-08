@@ -188,7 +188,7 @@ final class AudioEngine {
             referenceTake = t.takeType != .mix
             t.durationSeconds = recorder.stop()
             t.outputGainDB = outputGainDB
-            TakeRecorder.appendToManifest(t, estimatedSNRdB: snr.meanSNRdB)
+            TakeRecorder.appendToManifest(t)
             takeID = t.id
             takeCount = TakeRecorder.takeCount
             currentTake = nil

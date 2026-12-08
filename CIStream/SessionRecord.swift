@@ -87,18 +87,16 @@ extension [SessionRecord] {
     func exportCSV() -> String {
         let fmt = ISO8601DateFormatter()
         var csv = "timestamp,scene,mode,output_gain_db,suppression,sce_depth,treble_boost,effort_rating,duration_s,"
-        csv += "estimated_snr_db,noise_floor_db,min_snr_db,max_snr_db,take_id\n"
+        csv += "take_id\n"
         for r in sorted(by: { $0.timestamp > $1.timestamp }) {
             csv += "\(fmt.string(from: r.timestamp)),\(r.scene),\(r.mode),"
             csv += "\(String(format: "%.1f", r.outputGainDB)),"
-            csv += "\(String(format: "%.3f", r.suppressionStrength)),"
-            csv += "\(String(format: "%.3f", r.sceDepth)),"
-            csv += "\(String(format: "%.3f", r.trebleBoost)),"
+            // Wiener settings only apply in Wiener mode; left empty otherwise.
+            let wiener = r.mode == "Wiener"
+            csv += wiener ? "\(String(format: "%.3f", r.suppressionStrength))," : ","
+            csv += wiener ? "\(String(format: "%.3f", r.sceDepth))," : ","
+            csv += wiener ? "\(String(format: "%.3f", r.trebleBoost))," : ","
             csv += "\(r.effortRating),\(String(format: "%.1f", r.durationSeconds)),"
-            csv += "\(Self.csvField(r.estimatedSNRdB)),"
-            csv += "\(Self.csvField(r.noiseFloorDB)),"
-            csv += "\(Self.csvField(r.minSNRdB)),"
-            csv += "\(Self.csvField(r.maxSNRdB)),"
             csv += "\(r.takeID ?? "")\n"
         }
         return csv
